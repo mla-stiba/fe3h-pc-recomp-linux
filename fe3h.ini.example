@@ -1,0 +1,68 @@
+# fe3h.ini: settings for fe3h.exe. Copy this file to fe3h.ini next to fe3h.exe and remove the '#' of a line to change it.
+# Each line shows the default. A FE3H_* environment variable of the same name (FE3H_FPS_LIMIT for fps_limit) overrides
+# the file. Keys are case-insensitive; '#' and ';' start a comment; [sections] only group lines (runtime/cfg.c).
+
+[frame rate]
+# Frame rate limit: 30 or 60. The game's logic runs at 30; 60 is untested on this game.
+# fps_limit = 60
+
+[display]
+# Full screen (1) or a window (0).
+# fullscreen = 0
+# Window size, WxH.
+# window_size = 1920x1080
+# Game resolution, the size the game draws its picture in (PC ports' resolution setting): a 16:9 size of
+# 32n x 18n, from 1280x720 to 3840x2160 — 1280x720 (720p) for a GPU that cannot hold 1080p, 1920x1080
+# (the game's own, 1080p), 2560x1440 (2K/QHD), 3200x1800, 3840x2160 (4K/UHD). The window scales the
+# picture to its own size (fsr or bilinear below), so this is independent of the window.
+# output_res = 1920x1080
+# 3D render scale relative to the game resolution: game (100 %, the default) or 50..200 percent; above 100
+# supersamples the 3D scene (smoother edges, more GPU time), below 100 renders it smaller.
+# render_scale = game
+# Scaling the game's picture to a larger window: fsr (AMD FSR 1, sharper) or bilinear, and FSR's
+# sharpening 0..100.
+# upscaler = fsr
+# sharpness = 80
+# Colour output: srgb (the default; fixes the washed-out look when the game presents an sRGB image) or
+# unorm (the old behaviour, for comparing).
+# color = srgb
+# Vulkan present mode: mailbox (the default), fifo (vsync) or immediate.
+# vk_present = mailbox
+# Which GPU, by index in the Vulkan device list (the best one when unset).
+# gpu_index = 0
+
+[language]
+# The game's language, a Switch language code: ja, en-US, en-GB, fr, fr-CA, de, it, es, es-419, zh-Hans, zh-Hant, ko
+# (nl, pt, pt-BR and ru fall back inside the game). The Windows user locale decides when unset.
+# lang = en-US
+# docked (the console in its dock, 1080p) or handheld (720p).
+# operation_mode = docked
+
+[audio]
+# Volume, 0 to 100.
+# volume = 100
+
+# r20: dynamic rate control (fefw-r17's research): the game clock runs 0.97x in the hub and 0.557x on
+# loading screens; the output ring is held between a quarter and three quarters full by replaying the
+# newest frames (inaudible, <0.5%) when it runs low and dropping the stalest when it piles up, so there
+# is no underrun click and no drift. off returns to the fixed prefill.
+# audio_rate = on
+
+[video]
+# r20: present mode. fifo (the default): a 30 fps game on a 60 Hz panel presents every frame on exactly
+# two vblank intervals - the smoothest pacing, the fefw-r19 finding. mailbox only helps on a high-
+# refresh VRR display; immediate tears. The value is the mode asked for; the log names the one got.
+# present = fifo
+
+[host]
+# r20: the RADV/Mesa profile applied before the Vulkan device exists (fefw-r19): RADV_PERFTEST=localbos
+# (descriptor rings in host memory - on an APU the same DDR4 serves both sides, so every descriptor
+# rewrite saves its DMA copy) and mesa_no_dither (an 8-bit SDR swapchain). Your own environment always
+# wins. 0 skips the profile.
+# mesa_profile = on
+
+[input]
+# Button prompts and layout: auto (from the controller), nintendo or xbox.
+# pad_layout = auto
+# Rumble strength in percent, and off with 0.
+# rumble_strength = 80
