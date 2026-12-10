@@ -125,16 +125,16 @@ static void log_open(int game) {
         char *f = strrchr(dir, '/');
         if (f > cut) cut = f;
     }
-    if (cut && (size_t)(cut - dir) + sizeof "\\logs" <= sizeof dir) {
-        strcpy(cut, "\\logs");
+    if (cut && (size_t)(cut - dir) + sizeof "/logs" <= sizeof dir) {
+        strcpy(cut, "/logs");
         plat_file_mkdir_p(dir);
         for (int i = LOG_KEEP - 1; i > 0; i--) {   // fe3h.3.log -> fe3h.4.log, ..., fe3h.log -> fe3h.1.log
-            if (i > 1) snprintf(from, sizeof from, "%s\\fe3h.%d.log", dir, i - 1);
-            else snprintf(from, sizeof from, "%s\\fe3h.log", dir);
-            snprintf(to, sizeof to, "%s\\fe3h.%d.log", dir, i);
+            if (i > 1) snprintf(from, sizeof from, "%s/fe3h.%d.log", dir, i - 1);
+            else snprintf(from, sizeof from, "%s/fe3h.log", dir);
+            snprintf(to, sizeof to, "%s/fe3h.%d.log", dir, i);
             if (plat_file_exists(from)) plat_file_replace(from, to);
         }
-        snprintf(g_log_path, sizeof g_log_path, "%s\\fe3h.log", dir);
+        snprintf(g_log_path, sizeof g_log_path, "%s/fe3h.log", dir);
         g_log_file = plat_append_open(g_log_path);
     }
     if (!g_log_file) {
@@ -577,7 +577,7 @@ static const char *portable_path(const char *dir, const char *var, const char *s
     if (e && *e) {
         int abs_path = e[0] == '\\' || e[0] == '/' || e[1] == ':';
         if (abs_path) snprintf(out, cap, "%s", e);
-        else snprintf(out, cap, "%s\\%s", dir, e);
+        else snprintf(out, cap, "%s/%s", dir, e);
         return out;
     }
     char probe[MAX_PATH * 3];

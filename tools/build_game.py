@@ -379,7 +379,7 @@ def other_os(name):
     platform/win32.c, fe3h.rc; the Linux set (this port): gfx_window_sdl.c, input_sdl.c, swkbd_sdl.c,
     ui/menu_sdl.cpp, platform/linux.c."""
     stem = name.rsplit('.', 1)[0]
-    win32 = {'gfx_window.c', 'dpi_probe.c', 'nvn_api_old.c', 'win32.c', 'fe3h.rc'}
+    win32 = {'gfx_window.c', 'dpi_probe.c', 'win32.c', 'fe3h.rc'}
     if WIN:
         return stem.endswith('_sdl') or name == 'linux.c'
     return stem.endswith('_win') or name in win32

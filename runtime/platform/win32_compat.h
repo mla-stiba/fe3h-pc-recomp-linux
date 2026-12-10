@@ -50,7 +50,7 @@ typedef void *HWND;
 typedef void *PVOID;
 typedef void *HMODULE;
 typedef struct { DWORD nLength; void *lpSecurityDescriptor; int bInheritHandle; } SECURITY_ATTRIBUTES;
-typedef struct { int fd; } WinFile;   // a Win32 file handle on Linux: an fd in a box
+typedef struct { int kind; int fd; } WinFile;   // kind == 3: a Win32 file handle on Linux (matches WinHandle.kind at offset 0)
 typedef void *LPVOID;
 typedef union { LONGLONG QuadPart; } LARGE_INTEGER;   // also _LARGE_INTEGER, used as a value type
 typedef union { ULONGLONG QuadPart; DWORD LowPart, HighPart; } ULARGE_INTEGER;
@@ -72,7 +72,21 @@ typedef union { ULONGLONG QuadPart; DWORD LowPart, HighPart; } ULARGE_INTEGER;
 #define APIENTRY
 #define PASCAL
 
-static inline DWORD GetLastError(void) { return (DWORD)errno; }
+static inline DWORD GetLastError(void) {
+    switch (errno) {
+    case 0: return 0;
+    case ENOENT: return 2;        /* ERROR_FILE_NOT_FOUND */
+    case EACCES:
+    case EPERM: return 5;         /* ERROR_ACCESS_DENIED */
+    case ENOMEM: return 8;        /* ERROR_NOT_ENOUGH_MEMORY */
+    case EFAULT: return 998;      /* ERROR_NOACCESS */
+    case EEXIST: return 183;      /* ERROR_ALREADY_EXISTS */
+    case ENOSPC: return 112;      /* ERROR_DISK_FULL */
+    case ENOTDIR: return 212;     /* ERROR_DIRECTORY */
+    case ENOTEMPTY: return 145;   /* ERROR_DIR_NOT_EMPTY */
+    default: return (DWORD)errno;
+    }
+}
 
 // ---- locale (ov_system.c): the user's BCP-47 locale. plat_user_locale (platform layer) resolves it
 // from the environment (LANG/LC_*) and the C locale on Linux.
@@ -136,20 +150,48 @@ static inline LONGLONG InterlockedDecrement64(volatile LONGLONG *p) { return __a
 // ---- SRW locks and critical sections -> PlatMutex (the runtime never takes a shared lock's
 // read-parallelism; a plain mutex keeps the semantics and the exclusion)
 typedef PlatMutex SRWLOCK;
-typedef PlatMutex CRITICAL_SECTION;
+typedef struct {
+    PlatMutex m;
+    uint64_t owner;
+    uint32_t depth;
+} CRITICAL_SECTION;
 #define SRWLOCK_INIT {0}
 #define RTL_SRWLOCK_INIT {0}
+static inline uint64_t fe3h_cs_self(void) {
+    static _Thread_local uint64_t id;
+    static uint64_t next = 1;
+    if (!id) id = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+    return id;
+}
 static inline void InitializeSRWLock(SRWLOCK *l) { plat_mutex_init(l); }
 static inline void AcquireSRWLockExclusive(SRWLOCK *l) { plat_mutex_lock(l); }
 static inline void ReleaseSRWLockExclusive(SRWLOCK *l) { plat_mutex_unlock(l); }
 static inline void AcquireSRWLockShared(SRWLOCK *l) { plat_mutex_lock(l); }
 static inline void ReleaseSRWLockShared(SRWLOCK *l) { plat_mutex_unlock(l); }
 static inline int TryAcquireSRWLockExclusive(SRWLOCK *l) { return plat_mutex_trylock(l); }
-static inline void InitializeCriticalSection(CRITICAL_SECTION *l) { plat_mutex_init(l); }
-static inline void EnterCriticalSection(CRITICAL_SECTION *l) { plat_mutex_lock(l); }
-static inline void LeaveCriticalSection(CRITICAL_SECTION *l) { plat_mutex_unlock(l); }
+static inline void InitializeCriticalSection(CRITICAL_SECTION *l) { plat_mutex_init(&l->m); l->owner = 0; l->depth = 0; }
+static inline void EnterCriticalSection(CRITICAL_SECTION *l) {
+    uint64_t me = fe3h_cs_self();
+    if (__atomic_load_n(&l->owner, __ATOMIC_RELAXED) == me) { l->depth++; return; }
+    plat_mutex_lock(&l->m);
+    __atomic_store_n(&l->owner, me, __ATOMIC_RELAXED);
+    l->depth = 1;
+}
+static inline void LeaveCriticalSection(CRITICAL_SECTION *l) {
+    if (--l->depth == 0) {
+        __atomic_store_n(&l->owner, 0, __ATOMIC_RELEASE);
+        plat_mutex_unlock(&l->m);
+    }
+}
 static inline void DeleteCriticalSection(CRITICAL_SECTION *l) { (void)l; }
-static inline BOOL TryEnterCriticalSection(CRITICAL_SECTION *l) { return plat_mutex_trylock(l); }
+static inline BOOL TryEnterCriticalSection(CRITICAL_SECTION *l) {
+    uint64_t me = fe3h_cs_self();
+    if (__atomic_load_n(&l->owner, __ATOMIC_RELAXED) == me) { l->depth++; return 1; }
+    if (!plat_mutex_trylock(&l->m)) return 0;
+    __atomic_store_n(&l->owner, me, __ATOMIC_RELAXED);
+    l->depth = 1;
+    return 1;
+}
 
 // ---- condition variables
 typedef PlatCond CONDITION_VARIABLE;
@@ -199,6 +241,7 @@ static inline DWORD GetFullPathNameA(const char *path, DWORD cap, char *out, cha
     return (DWORD)strlen(buf) + 1;
 }
 static inline BOOL SetEvent(HANDLE hh) {
+    if (!hh) return FALSE;
     WinHandle *h = (WinHandle *)hh;
     plat_mutex_lock(&h->m);
     h->set = 1;
@@ -207,6 +250,7 @@ static inline BOOL SetEvent(HANDLE hh) {
     return 1;
 }
 static inline BOOL ResetEvent(HANDLE hh) {
+    if (!hh) return FALSE;
     WinHandle *h = (WinHandle *)hh;
     plat_mutex_lock(&h->m);
     h->set = 0;
@@ -238,7 +282,13 @@ static inline HANDLE CreateThread(void *attr, size_t stack, LPTHREAD_START_ROUTI
 }
 static inline void CloseHandle(HANDLE hh) {
     WinHandle *h = (WinHandle *)hh;
-    if (!h) return;
+    if (!h || hh == INVALID_HANDLE_VALUE) return;
+    if (h->kind == 3) {
+        WinFile *f = (WinFile *)hh;
+        close(f->fd);
+        free(f);
+        return;
+    }
     if (h->kind == 2) {
         // A Win32 thread handle can be closed while the thread runs. The thread owns its WinHandle
         // through its PlatThread (plat_thread_join frees the thread, not this); mark it uncloseable
@@ -459,20 +509,24 @@ static inline BOOL SwitchToThread(void) { return sched_yield() == 0; }
 #define THREAD_PRIORITY_IDLE -15
 // K32GetProcessMemoryInfo/PROCESS_MEMORY_COUNTERS_EX (vk_pipeline's pipeline-cache memory line)
 typedef struct { DWORD cb; DWORD PageFaultCount; size_t PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage; } PROCESS_MEMORY_COUNTERS;
-typedef struct { DWORD cb; DWORD PageFaultCount; size_t PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage; DWORD PrivateUsage; DWORD cb2; } PROCESS_MEMORY_COUNTERS_EX;   // flat: callers set .cb
-static inline BOOL K32GetProcessMemoryInfo(HANDLE h, PROCESS_MEMORY_COUNTERS_EX *out, DWORD n) {
-    (void)h; (void)n;
-    memset(out, 0, sizeof *out);
-    out->cb = sizeof *out;
+typedef struct { DWORD cb; DWORD PageFaultCount; size_t PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage; size_t PrivateUsage; } PROCESS_MEMORY_COUNTERS_EX;   // flat: callers set .cb
+static inline BOOL K32GetProcessMemoryInfo(HANDLE h, PROCESS_MEMORY_COUNTERS *out, DWORD n) {
+    (void)h;
+    if (!out || n < sizeof(PROCESS_MEMORY_COUNTERS)) return 0;
+    DWORD cap = n >= sizeof(PROCESS_MEMORY_COUNTERS_EX) ? sizeof(PROCESS_MEMORY_COUNTERS_EX) : sizeof(PROCESS_MEMORY_COUNTERS);
+    memset(out, 0, cap);
+    out->cb = cap;
     FILE *f = fopen("/proc/self/status", "r");
     if (!f) return 0;
     char line[128];
+    size_t rss_anon = 0;
     while (fgets(line, sizeof line, f)) {
         if (!strncmp(line, "VmHWM:", 6)) out->PeakWorkingSetSize = (size_t)(atol(line + 6) * 1024);
         else if (!strncmp(line, "VmRSS:", 6)) out->WorkingSetSize = (size_t)(atol(line + 6) * 1024);
-        else if (!strncmp(line, "VmPTE:", 6)) out->PrivateUsage = (DWORD)(atol(line + 6) * 1024);
+        else if (!strncmp(line, "RssAnon:", 8)) rss_anon = (size_t)(atol(line + 8) * 1024);
     }
     fclose(f);
+    if (n >= sizeof(PROCESS_MEMORY_COUNTERS_EX)) ((PROCESS_MEMORY_COUNTERS_EX *)out)->PrivateUsage = rss_anon;
     return 1;
 }
 static inline BOOL SetThreadPriority(HANDLE t, int prio) { (void)t; (void)prio; return 1; }
@@ -667,15 +721,21 @@ static inline int WideCharToMultiByte(DWORD cp, DWORD flags, const wchar_t *w, i
     memcpy(out, tmp, (size_t)c);
     return c;
 }
+static inline char *win_wide_path(const wchar_t *w, char *buf, size_t cap) {
+    int n = WideCharToMultiByte(0, 0, w, -1, buf, (int)cap - 1, NULL, NULL);
+    if (n <= 0) buf[0] = 0;
+    for (char *c = buf; *c; c++) if (*c == '\\') *c = '/';
+    return buf;
+}
 static inline DWORD GetFileAttributesW(const wchar_t *path) {
     char p[MAX_PATH];
-    win_wide_utf8(path, p, sizeof p);
+    win_wide_path(path, p, sizeof p);
     return GetFileAttributesA(p);
 }
 static inline BOOL SetFileAttributesW(const wchar_t *path, DWORD attr) {
     // the read-only bit is the only one the runtime sets or clears (fs_host's delete of a read-only save)
     char p[MAX_PATH];
-    win_wide_utf8(path, p, sizeof p);
+    win_wide_path(path, p, sizeof p);
     struct stat st;
     if (stat(p, &st) < 0) return 0;
     int mode = st.st_mode;
@@ -685,20 +745,21 @@ static inline BOOL SetFileAttributesW(const wchar_t *path, DWORD attr) {
 }
 static inline BOOL DeleteFileW(const wchar_t *path) {
     char p[MAX_PATH];
-    win_wide_utf8(path, p, sizeof p);
+    win_wide_path(path, p, sizeof p);
     return unlink(p) == 0;
 }
 static inline BOOL RemoveDirectoryW(const wchar_t *path) {
     char p[MAX_PATH];
-    win_wide_utf8(path, p, sizeof p);
+    win_wide_path(path, p, sizeof p);
     return rmdir(p) == 0;
 }
 #define MOVEFILE_WRITE_THROUGH 0x8
 #define FILE_FLAG_BACKUP_SEMANTICS 0x02000000
 static inline BOOL CreateHardLinkW(const wchar_t *to, const wchar_t *from, void *sec) {
+    (void)sec;
     char t[MAX_PATH], f[MAX_PATH];
-    win_wide_utf8(to, t, sizeof t);
-    win_wide_utf8(from, f, sizeof f);
+    win_wide_path(to, t, sizeof t);
+    win_wide_path(from, f, sizeof f);
     return link(f, t) == 0;
 }
 // SYSTEMTIME (fs_host names save backups by the wall clock)
@@ -722,8 +783,8 @@ static inline void GetSystemTime(SYSTEMTIME *t) {
 #define FILE_FLAG_SEQUENTIAL_SCAN 0x08000000
 static inline BOOL MoveFileExW(const wchar_t *from, const wchar_t *to, DWORD flags) {
     char f[MAX_PATH], t[MAX_PATH];
-    win_wide_utf8(from, f, sizeof f);
-    win_wide_utf8(to, t, sizeof t);
+    win_wide_path(from, f, sizeof f);
+    win_wide_path(to, t, sizeof t);
     if (rename(f, t) == 0) return 1;
     if ((flags & 0x1 /* REPLACE_EXISTING */) && errno == EEXIST && unlink(t) == 0) return rename(f, t) == 0;
     return 0;
@@ -769,7 +830,7 @@ static inline DWORD GetModuleFileNameW(HMODULE m, wchar_t *out, DWORD cap) {
 static inline HANDLE CreateFileW(const wchar_t *path, DWORD access, DWORD share, void *sec, DWORD disp, DWORD flags, void *tmpl) {
     (void)share; (void)sec; (void)tmpl;
     char utf8[MAX_PATH];
-    win_wide_utf8(path, utf8, sizeof utf8);   // full UTF-16 -> UTF-8 (fs_host builds real wide paths)
+    win_wide_path(path, utf8, sizeof utf8);   // full UTF-16 -> UTF-8 + '/' separators (fs_host builds real wide paths)
     int oflags = (access == GENERIC_READ) ? O_RDONLY
                : (access == GENERIC_WRITE) ? O_WRONLY : O_RDWR;
     if (disp == CREATE_ALWAYS) oflags |= O_CREAT | O_TRUNC;
@@ -780,6 +841,7 @@ static inline HANDLE CreateFileW(const wchar_t *path, DWORD access, DWORD share,
     int fd = open(utf8, oflags, 0644);
     if (fd < 0) return INVALID_HANDLE_VALUE;
     WinFile *f = (WinFile *)malloc(sizeof *f);
+    f->kind = 3;
     f->fd = fd;
     return (HANDLE)f;
 }
@@ -793,6 +855,7 @@ static inline HANDLE CreateFileA(const char *path, DWORD access, DWORD share, vo
     int fd = open(path, oflags, 0644);
     if (fd < 0) return INVALID_HANDLE_VALUE;
     WinFile *f = (WinFile *)malloc(sizeof *f);
+    f->kind = 3;
     f->fd = fd;
     return (HANDLE)f;
 }
@@ -803,13 +866,18 @@ static inline HANDLE FindFirstFileA(const char *pattern, WIN32_FIND_DATAA *fd) {
     return FindFirstFileExA(pattern, 0, fd, 0, NULL, 0);
 }
 
-static inline BOOL ReadFile(HANDLE h, void *buf, DWORD n, DWORD *read, OVERLAPPED *ov) {
+static inline BOOL ReadFile(HANDLE h, void *buf, DWORD n, DWORD *out_read, OVERLAPPED *ov) {
     WinFile *f = (WinFile *)h;
-    uint64_t off = ov ? (uint64_t)ov->Offset | ((uint64_t)ov->OffsetHigh << 32) : (uint64_t)lseek(f->fd, 0, SEEK_CUR);
-    ssize_t r = pread(f->fd, buf, n, (off_t)off);
+    ssize_t r;
+    if (ov) {
+        uint64_t off = (uint64_t)ov->Offset | ((uint64_t)ov->OffsetHigh << 32);
+        r = pread(f->fd, buf, n, (off_t)off);
+        if (r >= 0) ov->InternalHigh = (void *)(uintptr_t)r;
+    } else {
+        r = read(f->fd, buf, n);
+    }
     if (r < 0) return 0;
-    if (read) *read = (DWORD)r;
-    if (ov) { ov->InternalHigh = (void *)(uintptr_t)r; if (!ov->Offset && !ov->OffsetHigh) lseek(f->fd, r, SEEK_CUR); }
+    if (out_read) *out_read = (DWORD)r;
     return 1;
 }
 static inline BOOL WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov) {
@@ -846,17 +914,15 @@ static inline DWORD GetModuleFileNameA(HMODULE m, char *out, DWORD cap) {
 }
 static inline HMODULE GetModuleHandleW(const wchar_t *name) { (void)name; return (HANDLE)(intptr_t)1; }
 static inline DWORD GetFileAttributesA(const char *path) {
-    // a file or a directory exists: return something != INVALID_FILE_ATTRIBUTES; a directory: the
-    // FILE_ATTRIBUTE_DIRECTORY bit (fs_host.c/ov_system.c test it)
-    if (plat_file_exists(path)) return 0x80;   // FILE_ATTRIBUTE_NORMAL
-    if (plat_dir_exists(path)) return 0x10;    // FILE_ATTRIBUTE_DIRECTORY
-    return 0xFFFFFFFF;                          // INVALID_FILE_ATTRIBUTES
+    struct stat st;
+    if (stat(path, &st) < 0) return 0xFFFFFFFF;
+    return S_ISDIR(st.st_mode) ? 0x10 : 0x80;
 }
 #define INVALID_FILE_ATTRIBUTES 0xFFFFFFFFu
 #define FILE_ATTRIBUTE_DIRECTORY 0x10
 // Windows CRT argument order (tm*, time_t*); ov_system.c calls it that way.
-static inline struct tm *localtime_s(struct tm *out, const time_t *t) { return localtime_r(t, out); }
-static inline struct tm *gmtime_s(struct tm *out, const time_t *t) { return gmtime_r(t, out); }
+static inline int localtime_s(struct tm *out, const time_t *t) { return (out && t && localtime_r(t, out)) ? 0 : -1; }
+static inline int gmtime_s(struct tm *out, const time_t *t) { return (out && t && gmtime_r(t, out)) ? 0 : -1; }
 
 // CloseHandle for files: free the WinFile and close the fd. (CloseHandle above handles events/threads;
 // a unified version would need a kind tag on WinFile — the runtime never closes a file through a
@@ -878,7 +944,7 @@ typedef struct {
     DWORD nFileSizeHigh, nFileSizeLow;   // 64-bit size, high and low halves (fs_host reads both)
     wchar_t cFileName[260];
 } WIN32_FIND_DATAW;
-typedef struct { DIR *dir; char path[MAX_PATH]; } WinFind;
+typedef struct { DIR *dir; char path[MAX_PATH]; char suffix[64]; } WinFind;
 static __thread WinFind g_finds[8];
 
 static inline void find_fill(WinFind *f, const char *name, WIN32_FIND_DATAW *fd) {
@@ -893,8 +959,7 @@ static inline void find_fill(WinFind *f, const char *name, WIN32_FIND_DATAW *fd)
 }
 static inline HANDLE FindFirstFileW(const wchar_t *pattern, WIN32_FIND_DATAW *fd) {
     char p[MAX_PATH];
-    win_wide_utf8(pattern, p, sizeof p);
-    for (char *c = p; *c; c++) if (*c == '\\') *c = '/';   // the runtime builds both separators
+    win_wide_path(pattern, p, sizeof p);
     char *star = strrchr(p, '*');
     if (!star) return INVALID_HANDLE_VALUE;
     if (star != p && star[-1] == '/') star[-1] = 0;
@@ -905,9 +970,8 @@ static inline HANDLE FindFirstFileW(const wchar_t *pattern, WIN32_FIND_DATAW *fd
     f->dir = opendir(p[0] ? p : ".");
     if (!f->dir) return INVALID_HANDLE_VALUE;
     snprintf(f->path, sizeof f->path, "%s", p[0] ? p : ".");
-    struct dirent *e;
-    while ((e = readdir(f->dir))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    struct dirent *e = readdir(f->dir);
+    if (e) {
         find_fill(f, e->d_name, fd);
         return (HANDLE)f;
     }
@@ -918,9 +982,8 @@ static inline HANDLE FindFirstFileW(const wchar_t *pattern, WIN32_FIND_DATAW *fd
 static inline BOOL FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd) {
     WinFind *f = (WinFind *)h;
     if (!f || !f->dir) return 0;
-    struct dirent *e;
-    while ((e = readdir(f->dir))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    struct dirent *e = readdir(f->dir);
+    if (e) {
         find_fill(f, e->d_name, fd);
         return 1;
     }
@@ -937,6 +1000,12 @@ static inline BOOL FindClose(HANDLE h) {
 #define FindExInfoBasic 1
 #define FindExSearchNameMatch 0
 #define FIND_FIRST_EX_LARGE_FETCH 2
+static inline int win_find_match(const char *name, const char *suffix) {
+    if (!strcmp(name, ".") || !strcmp(name, "..")) return 0;
+    if (!suffix || !*suffix) return 1;
+    size_t nl = strlen(name), sl = strlen(suffix);
+    return nl >= sl && !strcmp(name + nl - sl, suffix);
+}
 static inline HANDLE FindFirstFileExA(const char *pattern, int info, WIN32_FIND_DATAA *fd, int search, void *filter, DWORD flags) {
     (void)info; (void)search; (void)filter; (void)flags;
     char p[MAX_PATH];
@@ -944,18 +1013,19 @@ static inline HANDLE FindFirstFileExA(const char *pattern, int info, WIN32_FIND_
     for (char *c = p; *c; c++) if (*c == '\\') *c = '/';
     char *star = strrchr(p, '*');
     if (!star) return INVALID_HANDLE_VALUE;
-    if (star != p && star[-1] == '/') star[-1] = 0;
-    *star = 0;
-    // the part before '*' is a file prefix; everything after (usually empty) a suffix
+    const char *suf = star + 1;
     WinFind *f = NULL;
     for (int i = 0; i < 8; i++) if (!g_finds[i].dir) { f = &g_finds[i]; break; }
     if (!f) return INVALID_HANDLE_VALUE;
+    snprintf(f->suffix, sizeof f->suffix, "%s", suf);
+    if (star != p && star[-1] == '/') star[-1] = 0;
+    *star = 0;
     f->dir = opendir(p[0] ? p : ".");
     if (!f->dir) return INVALID_HANDLE_VALUE;
     snprintf(f->path, sizeof f->path, "%s", p[0] ? p : ".");
     struct dirent *e;
     while ((e = readdir(f->dir))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (!win_find_match(e->d_name, f->suffix)) continue;
         memset(fd, 0, sizeof *fd);
         snprintf(fd->cFileName, sizeof fd->cFileName, "%s", e->d_name);
         char full[MAX_PATH * 2];
@@ -975,7 +1045,7 @@ static inline BOOL FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd) {
     if (!f || !f->dir) return 0;
     struct dirent *e;
     while ((e = readdir(f->dir))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (!win_find_match(e->d_name, f->suffix)) continue;
         memset(fd, 0, sizeof *fd);
         snprintf(fd->cFileName, sizeof fd->cFileName, "%s", e->d_name);
         char full[MAX_PATH * 2];
@@ -994,12 +1064,8 @@ static inline BOOL FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd) {
 static inline BOOL CreateDirectoryW(const wchar_t *path, void *sa) {
     (void)sa;
     char utf8[MAX_PATH];
-    size_t n = 0;
-    for (; path && path[n] && n + 4 < sizeof utf8; n++) utf8[n] = path[n] < 0x80 ? (char)path[n] : '?';
-    utf8[n] = 0;
-    if (mkdir(utf8, 0755) == 0) return 1;
-    errno = EEXIST;   // the callers test ERROR_ALREADY_EXISTS
-    return 0;
+    win_wide_path(path, utf8, sizeof utf8);
+    return mkdir(utf8, 0755) == 0;
 }
 #define ERROR_ALREADY_EXISTS 183
 #define ERROR_PATH_NOT_FOUND 3
@@ -1110,7 +1176,7 @@ static inline size_t VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *ou
 static inline void *VirtualAlloc(void *at, size_t size, DWORD type, DWORD prot) {
     (void)type;
     int p = prot ? (int)prot : PROT_NONE;
-    void *r = mmap(at, size, p, MAP_PRIVATE | MAP_ANONYMOUS | (at ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+    void *r = mmap(at, size, p, MAP_PRIVATE | MAP_ANONYMOUS | (at ? MAP_FIXED : 0), -1, 0);
     return r == MAP_FAILED ? NULL : r;
 }
 static inline BOOL VirtualProtect(void *at, size_t size, DWORD prot, DWORD *old) {

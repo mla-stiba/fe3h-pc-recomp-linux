@@ -44,15 +44,36 @@ static int layer_present(const char *name) {
     return found;
 }
 
-static int create_instance(void) {
-#ifdef _WIN32
-    const char *ext[5] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
-#else
-    // Linux port: the surface extension of the session; SDL_Vulkan_CreateSurface works with either,
-    // and the window (gfx_window_sdl.c) enables both XCB and Wayland in vk.h's VK_USE_PLATFORM set.
-    const char *ext[5] = {VK_KHR_SURFACE_EXTENSION_NAME};
+#ifndef _WIN32
+const char *const *gfx_window_vk_extensions(uint32_t *n);
 #endif
-    uint32_t n_ext = 2;
+
+static int create_instance(void) {
+    const char *ext[16] = {0};
+    uint32_t n_ext = 0;
+#ifdef _WIN32
+    ext[n_ext++] = VK_KHR_SURFACE_EXTENSION_NAME;
+    ext[n_ext++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+#else
+    // Linux port: query SDL for the active session's surface extensions when video is initialized,
+    // otherwise fall back to enumerating available Wayland/XCB surface extensions.
+    uint32_t sdl_n = 0;
+    const char *const *sdl_ext = gfx_window_vk_extensions(&sdl_n);
+    if (sdl_ext && sdl_n) {
+        for (uint32_t i = 0; i < sdl_n && n_ext < 12; i++) ext[n_ext++] = sdl_ext[i];
+    } else {
+        uint32_t avail_n = 0;
+        vkEnumerateInstanceExtensionProperties(NULL, &avail_n, NULL);
+        VkExtensionProperties *avail = calloc(avail_n ? avail_n : 1, sizeof *avail);
+        if (avail) vkEnumerateInstanceExtensionProperties(NULL, &avail_n, avail);
+        ext[n_ext++] = VK_KHR_SURFACE_EXTENSION_NAME;
+        if (avail && has_ext(avail, avail_n, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME))
+            ext[n_ext++] = VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME;
+        if (avail && has_ext(avail, avail_n, VK_KHR_XCB_SURFACE_EXTENSION_NAME))
+            ext[n_ext++] = VK_KHR_XCB_SURFACE_EXTENSION_NAME;
+        free(avail);
+    }
+#endif
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
     // FE3H_VK_VALIDATION=1: the Khronos layer; =gpu: with GPU-assisted validation too, which instruments every shader's
     // buffer and image accesses and names an out-of-bounds store (slow; for a device loss the breadcrumbs cannot place).

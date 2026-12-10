@@ -34,7 +34,8 @@
 #define VSYNC_HZ 60ull
 #define VSYNC_NS (1000000000ull / VSYNC_HZ)
 
-static void menu_sdl_event(const SDL_Event *e);   // ui/menu_sdl.cpp
+void menu_sdl_event(const SDL_Event *e);   // ui/menu_sdl.cpp
+static int create_swapchain(void);
 
 // ---- state (mirrors gfx_window.c's, one source of truth per OS build)
 static SDL_Window *g_win;
@@ -134,7 +135,7 @@ uint64_t gfx_vsync_time_ns(uint64_t tick) { return g_vs_start_ns + tick * VSYNC_
 
 int gfx_window_focused(void) { return g_focused; }
 void *gfx_window_handle(void) { return g_win; }   // vk.h's neutral handle (SDL_Window*)
-unsigned gfx_window_focus_messages(void) { unsigned n = g_focus_msgs; g_focus_msgs = 0; return n; }
+unsigned gfx_window_focus_messages(void) { return (unsigned)__atomic_load_n(&g_focus_msgs, __ATOMIC_RELAXED); }
 
 // The probe's GetClientRect through the shim (gfx_window_probe.c's resize check)
 int fe3h_sdl_client_size(int *w, int *h) {
@@ -219,6 +220,10 @@ void gfx_window_focus_changed(int on) {   // input_sdl.c calls on focus events (
 
 // ---- Vulkan surface: the extensions SDL needs, and the presentable check
 const char *const *gfx_window_vk_extensions(uint32_t *n) {
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) {
+        if (n) *n = 0;
+        return NULL;
+    }
     return SDL_Vulkan_GetInstanceExtensions(n);
 }
 
@@ -286,10 +291,10 @@ static int window_main(void *arg) {
 void gfx_window_start(void) {
     SDL_LockMutex(g_start_lock);
     if (!g_started) {
-        if (!vk_init()) rt_fatal("gfx: no usable Vulkan device (see the vk: lines above)");
-        VkCtx *c = vk_ctx();
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS))
             rt_fatal("gfx: SDL_Init failed: %s", SDL_GetError());
+        if (!vk_init()) rt_fatal("gfx: no usable Vulkan device (see the vk: lines above)");
+        VkCtx *c = vk_ctx();
         g_ql = g_ql ? g_ql : SDL_CreateMutex();
         g_pl = g_pl ? g_pl : SDL_CreateMutex();
         if (!g_thread) g_thread = SDL_CreateThread(window_main, "window", NULL);
@@ -297,13 +302,32 @@ void gfx_window_start(void) {
         if (g_wnd_failed || !g_win) rt_fatal("gfx: window creation failed");
         if (!SDL_Vulkan_CreateSurface(g_win, c->instance, NULL, &g_surface))
             rt_fatal("gfx: SDL_Vulkan_CreateSurface failed: %s", SDL_GetError());
+        VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                       .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                                       .queueFamilyIndex = c->gfx_family};
+        if (vkCreateCommandPool(c->device, &pci, NULL, &g_pool) != VK_SUCCESS)
+            rt_fatal("gfx: vkCreateCommandPool failed");
+        VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                          .commandPool = g_pool,
+                                          .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                          .commandBufferCount = FRAMES};
+        if (vkAllocateCommandBuffers(c->device, &ai, g_cb) != VK_SUCCESS)
+            rt_fatal("gfx: vkAllocateCommandBuffers failed");
         for (int i = 0; i < FRAMES; i++) {
             VkFenceCreateInfo fc = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
             vkCreateFence(c->device, &fc, NULL, &g_fence[i]);
             VkSemaphoreCreateInfo sc = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
             vkCreateSemaphore(c->device, &sc, NULL, &g_acquire[i]);
         }
+        g_frame = 0;
         g_started = 1;
+        SDL_LockMutex(g_pl);
+        create_swapchain();
+        SDL_UnlockMutex(g_pl);
+        int cw = 0, ch = 0;
+        SDL_GetWindowSizeInPixels(g_win, &cw, &ch);
+        rt_log("gfx: window %dx%d at DPI %u, swapchain %ux%u format %d", cw, ch, gfx_window_dpi(),
+               g_sc_ext.width, g_sc_ext.height, (int)g_sc_fmt);
         vsync_ensure();
     }
     SDL_UnlockMutex(g_start_lock);
@@ -382,25 +406,40 @@ static int create_swapchain(void) {
     if (count > MAX_IMAGES) count = MAX_IMAGES;
     vk_queue_lock();
     vkDeviceWaitIdle(c->device);
-    VkSwapchainKHR old = g_sc;
+    VkSwapchainKHR old = g_sc, new_sc = VK_NULL_HANDLE;
+    VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if (!(caps.supportedCompositeAlpha & alpha)) {
+        static const VkCompositeAlphaFlagBitsKHR order[] = {
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+            VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+        };
+        for (size_t i = 0; i < sizeof order / sizeof *order; i++) {
+            if (caps.supportedCompositeAlpha & order[i]) { alpha = order[i]; break; }
+        }
+    }
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     VkSwapchainCreateInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_surface, .minImageCount = count,
         .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageUsage = usage,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
+        .compositeAlpha = alpha, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
         .oldSwapchain = old};
-    VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
+    VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &new_sc);
     if (r != VK_SUCCESS) {
         rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
-        g_sc = old;
         vk_queue_unlock();
         return 0;
     }
     destroy_swapchain_locked(c);
+    g_sc = new_sc;
     g_sc_fmt = sf.format;
     g_sc_ext = ext;
-    g_sc_n = MAX_IMAGES;
+    uint32_t img_n = 0;
+    vkGetSwapchainImagesKHR(c->device, g_sc, &img_n, NULL);
+    g_sc_n = img_n > MAX_IMAGES ? MAX_IMAGES : img_n;
     vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
     VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < g_sc_n; i++) {
@@ -426,13 +465,20 @@ static void sync_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, Vk
 }
 
 static int fit_rect(int cw, int ch, int sw, int sh, int out[4]) {
-    if (cw <= 0 || ch <= 0 || sw <= 0 || sh <= 0) return 0;
-    double scale = (double)sw / cw < (double)sh / ch ? (double)cw / sw : (double)ch / sh;
-    int w = (int)(sw * scale + 0.5), h = (int)(sh * scale + 0.5);
-    out[0] = (cw - w) / 2;
-    out[1] = (ch - h) / 2;
-    out[2] = w;
-    out[3] = h;
+    out[0] = 0, out[1] = 0, out[2] = sw, out[3] = sh;
+    if (cw <= 0 || ch <= 0 || strcmp(cfg_value("FE3H_ASPECT"), "fit")) return 0;
+    long long a = (long long)cw * sh, b = (long long)ch * sw;
+    if (a < b) {
+        int fw = (int)((a + ch / 2) / ch);
+        if (fw >= sw - 1) return 0;
+        out[0] = (sw - fw) / 2, out[2] = fw;
+    } else if (a > b) {
+        int fh = (int)(((long long)ch * sw + cw / 2) / cw);
+        if (fh >= sh - 1) return 0;
+        out[1] = (sh - fh) / 2, out[3] = fh;
+    } else {
+        return 0;
+    }
     return 1;
 }
 
@@ -464,7 +510,10 @@ static void flip_locked(void) {
     VkCtx *c = vk_ctx();
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &g_sc,
                            .pImageIndices = &g_flip_idx, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_done[g_flip_idx]};
-    if (vkQueuePresentKHR(c->gfx_queue, &pi) != VK_SUCCESS) __atomic_store_n(&g_dirty, 1, __ATOMIC_RELAXED);
+    vk_queue_lock();
+    VkResult r = vkQueuePresentKHR(c->gfx_queue, &pi);
+    vk_queue_unlock();
+    if (r != VK_SUCCESS) __atomic_store_n(&g_dirty, 1, __ATOMIC_RELAXED);
     g_flip_on = 0;
 }
 
@@ -574,25 +623,35 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
     vkEndCommandBuffer(cb);
 
-    VkPipelineStageFlags wait = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb,
-                       .waitSemaphoreCount = 1, .pWaitSemaphores = &g_acquire[slot], .pWaitDstStageMask = &wait,
-                       .signalSemaphoreCount = 1, .pSignalSemaphores = &g_render_done[idx]};
-    if (vkQueueSubmit(c->gfx_queue, 1, &si, g_fence[slot]) != VK_SUCCESS) goto out;
-    g_frame++;
-    g_cap_valid = cap;
-    if (cap) g_cap_w = g_sc_ext.width, g_cap_h = g_sc_ext.height;
-    if (defer) {
-        g_flip_on = 1;
-        g_flip_idx = idx;
-    } else {
-        VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &g_sc,
-                               .pImageIndices = &idx, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_done[idx]};
-        if (vkQueuePresentKHR(c->gfx_queue, &pi) != VK_SUCCESS) __atomic_store_n(&g_dirty, 1, __ATOMIC_RELAXED);
+    VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
+                                  .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT};
+    VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_render_done[idx],
+                                 .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &wait,
+                        .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = 1,
+                        .pSignalSemaphoreInfos = &sig};
+    vk_queue_lock();
+    r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
+    vk_queue_unlock();
+    if (r != VK_SUCCESS) {
+        rt_log("gfx: present submit failed (%d)", (int)r);
+        goto out;
     }
-    if (menu_shot) {
-        extern void menu_capture_png(const char *path, const uint8_t *px, int w, int h, int bgra);
-        menu_capture_png(menu_shot, g_cap_ptr, g_cap_w, g_cap_h, g_sc_view_fmt == VK_FORMAT_B8G8R8A8_UNORM);
+    g_frame++;
+    g_flip_on = 1;
+    g_flip_idx = idx;
+    if (!defer) flip_locked();
+    if (cap) {
+        vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull);
+        vmaInvalidateAllocation(c->vma, g_cap_alloc, 0, VK_WHOLE_SIZE);
+        g_cap_w = (int)g_sc_ext.width;
+        g_cap_h = (int)g_sc_ext.height;
+        g_cap_valid = 1;
+        if (menu_shot) {
+            extern void menu_capture_png(const char *path, const uint8_t *px, int w, int h, int bgra);
+            menu_capture_png(menu_shot, g_cap_ptr, g_cap_w, g_cap_h, g_sc_view_fmt == VK_FORMAT_B8G8R8A8_UNORM);
+        }
     }
 out:
     SDL_UnlockMutex(g_pl);

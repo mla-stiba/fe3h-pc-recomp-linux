@@ -16,6 +16,7 @@
 #include "kernel.h"
 #include "vk.h"
 
+#undef R_OK
 #define R_OK 0u
 #define ST_FREE 0u
 #define ST_STACK 0xBu
