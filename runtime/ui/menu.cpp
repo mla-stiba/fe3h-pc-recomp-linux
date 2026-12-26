@@ -263,6 +263,12 @@ static const struct { const char *lang; UiTextId name; } kCjk[] = {
     {"zh-Hant", UI_MENU_LANGNAME_ZH_HANT},
 };
 
+static int is_sfnt_data(const uint8_t *d, uint64_t sz) {
+    if (!d || sz < 12) return 0;
+    return (!d[0] && d[1] == 1 && !d[2] && !d[3]) ||
+           !memcmp(d, "OTTO", 4) || !memcmp(d, "ttcf", 4) || !memcmp(d, "true", 4) || !memcmp(d, "typ1", 4);
+}
+
 static int fonts_up(float scale) {
     enum { N = sizeof kCjk / sizeof *kCjk };
     ImFontAtlas *fa = ImGui::GetIO().Fonts;
@@ -277,6 +283,12 @@ static int fonts_up(float scale) {
         char path[512];
         uint64_t size = 0;
         if (!plat_font_path(kCjk[i].lang, path, sizeof path) || !(data[i] = plat_file_read(path, &size))) continue;
+        if (!is_sfnt_data(data[i], size)) {
+            rt_log("menu: skipping unsupported font %s", path);
+            free(data[i]);
+            data[i] = NULL;
+            continue;
+        }
         merged++;
         ImFontGlyphRangesBuilder b;
         b.AddText(ui_text_in("en", kCjk[i].name));

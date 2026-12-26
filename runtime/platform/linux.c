@@ -1340,6 +1340,8 @@ typedef struct {
     int (*CharSetAddChar)(FcCharSet *, unsigned int);
     void (*CharSetDestroy)(FcCharSet *);
     FcPattern *(*FontMatch)(FcConfig *, FcPattern *, int *);   // 3 args: (config, pattern, FcResult *)
+    int (*ConfigSubstitute)(FcConfig *, FcPattern *, int);     // FcMatchPattern = 0
+    void (*DefaultSubstitute)(FcPattern *);
     int (*PatternGetCharSet)(const FcPattern *, const char *, int, FcCharSet **);
     int (*CharSetHasChar)(const FcCharSet *, unsigned int);
     FcConfig *(*ConfigGetCurrent)(void);
@@ -1361,6 +1363,8 @@ static int fc_load(void) {
     fc.CharSetAddChar = (int (*)(FcCharSet *, unsigned int))plat_lib_sym(lib, "FcCharSetAddChar");
     fc.CharSetDestroy = (void (*)(FcCharSet *))plat_lib_sym(lib, "FcCharSetDestroy");
     fc.FontMatch = (FcPattern *(*)(FcConfig *, FcPattern *, int *))plat_lib_sym(lib, "FcFontMatch");
+    fc.ConfigSubstitute = (int (*)(FcConfig *, FcPattern *, int))plat_lib_sym(lib, "FcConfigSubstitute");
+    fc.DefaultSubstitute = (void (*)(FcPattern *))plat_lib_sym(lib, "FcDefaultSubstitute");
     fc.PatternGetCharSet = (int (*)(const FcPattern *, const char *, int, FcCharSet **))plat_lib_sym(lib, "FcPatternGetCharSet");
     fc.CharSetHasChar = (int (*)(const FcCharSet *, unsigned int))plat_lib_sym(lib, "FcCharSetHasChar");
     fc.ConfigGetCurrent = (FcConfig *(*)(void))plat_lib_sym(lib, "FcConfigGetCurrent");
@@ -1380,6 +1384,17 @@ static int fc_load(void) {
     }
     fc.state = 1;
     return 1;
+}
+
+static int is_sfnt_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint8_t h[4];
+    int ok = fread(h, 1, 4, f) == 4 &&
+             ((!h[0] && h[1] == 1 && !h[2] && !h[3]) ||
+              !memcmp(h, "OTTO", 4) || !memcmp(h, "ttcf", 4) || !memcmp(h, "true", 4) || !memcmp(h, "typ1", 4));
+    fclose(f);
+    return ok;
 }
 
 // The file fontconfig picks for this language, or 0. Asks for the generic CJK-capable family with the language set and
@@ -1404,17 +1419,19 @@ static int fc_font_for(const char *lang, char *out, size_t cap) {
     if (cs) {
         fc.CharSetAddChar(cs, cp);
         if (fc.PatternAddCharSet(pat, "charset", cs)) {
+            if (fc.ConfigSubstitute) fc.ConfigSubstitute(fc.ConfigGetCurrent(), pat, 0 /* FcMatchPattern */);
+            if (fc.DefaultSubstitute) fc.DefaultSubstitute(pat);
             int result = 0;   // FcResult; FcFontMatch asserts when this pointer is NULL
             FcPattern *m = fc.FontMatch(fc.ConfigGetCurrent(), pat, &result);
             unsigned char *file = NULL;
             if (m) {
                 // fontconfig returns the closest pattern even when nothing covers the character, so check the charset
-                // before trusting it: without this a Latin-only system hands back DejaVu Sans and the menu merges no
-                // glyphs while believing it did.
+                // and SFNT/TTC header before trusting it: without ConfigSubstitute+DefaultSubstitute some setups match
+                // a gzipped bitmap .pcf.gz which stb_truetype asserts on; a Latin-only fallback covers no CJK glyph.
                 FcCharSet *got = NULL;
                 if (result == 0 /* FcResultMatch */ &&
                     fc.PatternGetCharSet(m, "charset", 0, &got) == 0 && got && fc.CharSetHasChar(got, cp) &&
-                    fc.PatternGetString(m, "file", 0, &file) == 0 && file)
+                    fc.PatternGetString(m, "file", 0, &file) == 0 && file && is_sfnt_file((const char *)file))
                     ok = snprintf(out, cap, "%s", (const char *)file) < (int)cap;
                 fc.PatternDestroy(m);
             }

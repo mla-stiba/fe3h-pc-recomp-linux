@@ -41,7 +41,7 @@ static double qpc_ms(uint64_t ticks) {
 }
 
 // ---------------------------------------------------------------- pools
-enum { POOL_IMPORT = 1, POOL_PHYS, POOL_VIRT };
+enum { POOL_IMPORT = 1, POOL_PHYS, POOL_VIRT, POOL_DEV };
 enum { MS_NONE, MS_ON, MS_REFUSED };
 
 typedef struct { struct PoolRec *phys; uint64_t off; } VPage;   // virtual page -> physical pool and offset
@@ -262,6 +262,13 @@ int vk_pool_init(pool_t *p) {
     } else if (p->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL) {
         r->kind = POOL_PHYS;
         ok = alloc_physical(c, r);
+#ifndef _WIN32
+    } else if (p->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) {
+        // On Linux/amdgpu, importing CPU_NO_ACCESS pools via VK_EXT_external_memory_host registers ~1.88 GiB
+        // of userptr BOs that amdgpu validates inside every CS ioctl; keep them in native DEVICE_LOCAL memory.
+        r->kind = POOL_DEV;
+        ok = alloc_physical(c, r);
+#endif
     } else {
         r->kind = POOL_IMPORT;
         mem_thaw((uintptr_t)p->mem, p->size);   // the import may need write access to the pages
@@ -411,7 +418,7 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
     const pidx_ent *e = pidx_find(&pool_index, (uintptr_t)addr, size);
     PoolRec *r = e ? e->buf : NULL;
     int ok = 0;
-    if (r && (r->kind == POOL_IMPORT ? r->buf != VK_NULL_HANDLE : r->kind == POOL_PHYS)) {
+    if (r && (r->kind == POOL_IMPORT ? r->buf != VK_NULL_HANDLE : (r->kind == POOL_PHYS || r->kind == POOL_DEV))) {
         int i = (int)(e - pool_index.e);
         if ((i == 0 || pool_index.maxhi[i - 1] <= e->lo) && (i + 1 == pool_index.n || pool_index.e[i + 1].lo >= e->hi)) {
             ResolveHit *h = rhit_slot(addr);
@@ -428,7 +435,7 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
         out->offset = addr - r->import_lo;
         out->avail = r->import_hi - addr;
         ok = 1;
-    } else if (r && r->kind == POOL_PHYS) {
+    } else if (r && (r->kind == POOL_PHYS || r->kind == POOL_DEV)) {
         out->buffer = r->buf;
         out->offset = out->alloc_offset = addr - r->lo;
         out->avail = r->size - out->offset;
@@ -513,7 +520,7 @@ void vk_mem_census(uint64_t frame) {
     typedef struct { int kind; uint32_t flags; uint64_t n, bytes; } Group;
     Group g[64];
     int ng = 0;
-    uint64_t total[4] = {0}, count[4] = {0};
+    uint64_t total[5] = {0}, count[5] = {0};
     AcquireSRWLockShared(&pool_lock);
     for (int i = 0; i < pool_index.n; i++) {
         const PoolRec *r = pool_index.e[i].buf;
@@ -525,11 +532,12 @@ void vk_mem_census(uint64_t frame) {
     }
     ReleaseSRWLockShared(&pool_lock);
     rt_log("mem: census at frame %llu: import %llu pools %.1f MiB (%ld without a GPU buffer), physical %llu pools %.1f MiB, "
-           "virtual %llu pools %.1f MiB of address space",
+           "virtual %llu pools %.1f MiB of address space, device %llu pools %.1f MiB",
            (unsigned long long)frame, (unsigned long long)count[POOL_IMPORT], total[POOL_IMPORT] / 1048576.0,
            n_import_failures, (unsigned long long)count[POOL_PHYS], total[POOL_PHYS] / 1048576.0,
-           (unsigned long long)count[POOL_VIRT], total[POOL_VIRT] / 1048576.0);
-    static const char *const kinds[] = {"", "import", "physical", "virtual"};
+           (unsigned long long)count[POOL_VIRT], total[POOL_VIRT] / 1048576.0,
+           (unsigned long long)count[POOL_DEV], total[POOL_DEV] / 1048576.0);
+    static const char *const kinds[] = {"", "import", "physical", "virtual", "device"};
     for (int j = 0; j < ng; j++) {
         char f[160];
         flag_names(g[j].flags, f, sizeof f);
@@ -581,7 +589,7 @@ int vk_mem_vram(uint64_t *used, uint64_t *budget, int *exact) {
 static uint32_t *gen_chunk[GEN_CHUNKS];
 static uint32_t gen_now;                 // last generation handed out
 static SRWLOCK gen_lock = SRWLOCK_INIT;
-static uint64_t gen_pages[1024];
+static uint64_t gen_pages[16384];
 // The newest generation stamped on any page of each 2 MiB region (the write-watch snapshot regions below): the mirror
 // sync skips regions with nothing newer than its pool's mirror.
 #define REG_SHIFT 21
@@ -1792,7 +1800,7 @@ void vk_mem_stats(VkMemStats *s) {
         const PoolRec *r = pool_index.e[i].buf;
         if (r->kind == POOL_IMPORT) s->imported_pools++;
         else if (r->kind == POOL_PHYS) s->physical_pools++;
-        else s->virtual_pools++;
+        else if (r->kind == POOL_VIRT) s->virtual_pools++;
     }
     ReleaseSRWLockShared(&pool_lock);
     s->import_failures = (uint64_t)n_import_failures;

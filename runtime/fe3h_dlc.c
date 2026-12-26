@@ -36,6 +36,7 @@ static void scan(void) {
     if (scanned) return;
     scanned = 1;
     if (!fs_host_dlc_root(dlc_dir, sizeof dlc_dir)) {
+        rt_log("aoc: no add-on content root (set FE3H_DLC_DIR or place romfs-dlc beside romfs-index.bin)");
         dlc_count = 0;
         return;
     }

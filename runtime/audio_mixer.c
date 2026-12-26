@@ -120,9 +120,11 @@ static void ring_pull(Mixer *m, float *out, uint32_t frames) {
         atomic_store_explicit(&m->rd, wr, memory_order_release);
         return;
     }
+    uint64_t target = (uint64_t)m->target;
     uint64_t prefill = (uint64_t)m->frame * (uint64_t)m->prefill;
+    if (target > prefill) prefill = target;
     if (prefill < frames) prefill = frames;
-    if (prefill > RING_FRAMES) prefill = RING_FRAMES;
+    if (prefill > RING_FRAMES / 2) prefill = RING_FRAMES / 2;
     if (!m->ready) {
         if (have < prefill) {
             memset(out, 0, (size_t)frames * 2 * sizeof(float));
@@ -130,49 +132,81 @@ static void ring_pull(Mixer *m, float *out, uint32_t frames) {
         }
         m->ready = 1;
     }
-    uint64_t keep = (prefill > (uint64_t)m->target ? prefill : (uint64_t)m->target) + frames;
+    uint64_t keep = (prefill > target ? prefill : target) + frames;
     uint64_t slack = (uint64_t)m->rate * QUEUE_SLACK_MS / 1000;
     if (have > keep + slack) {   // piled up while the device stalled: skip the oldest, keep target + request
         atomic_fetch_add(&m->skipped_frames, have - keep);
         rd = wr - keep;
         have = keep;
     }
-    // r20 (fefw-r17's rate control): the producer runs at the game clock (0.97x in the hub, 0.557x on
-    // loading screens), the device at real time; a fixed prefill either underruns or piles up. The level
-    // is held between a quarter and three quarters of the ring: below, up to frames/8 of the most recent
-    // audio is replayed this pull (about 0.4%, inaudible next to the click it prevents - rd only advances
-    // past a replayed frame once on the next pull); above, the oldest frames are dropped. rd is a local
-    // until the store below, so rewinding it here is safe: the ring content of those frames still exists.
-    // FE3H_AUDIO_RATE=off returns to the fixed-prefill behaviour.
+    // Dynamic rate control: keep the ring in a healthy band relative to the active target using continuous linear
+    // resampling so ring-pointer adjustments never create step discontinuities at callback boundaries.
     static int rate_ctl = -1;
     if (rate_ctl < 0) {
         const char *rc = cfg_get("FE3H_AUDIO_RATE");
         rate_ctl = !(rc && !strcmp(rc, "off"));
     }
-    if (rate_ctl && have > 4) {
-        uint64_t quarter = RING_FRAMES / 4;
-        if (have < quarter && rd > frames) {
-            uint32_t pad = frames / 8;
-            if ((uint64_t)pad > quarter - have) pad = (uint32_t)(quarter - have);
-            if ((uint64_t)pad > rd) pad = (uint32_t)rd;
-            rd -= pad;   // replay the newest pad frames: the device hears them again, no gap, no click
-            have += pad;
+    uint64_t src_take = frames;
+    if (rate_ctl && have >= 2) {
+        uint64_t low = target ? target / 2 : (uint64_t)frames;
+        if (low < frames) low = frames;
+        uint64_t high = keep + slack / 2;
+        if (have < frames) {
+            src_take = have - 1;
+            if (src_take < frames / 2) src_take = have;
+            atomic_fetch_add(&m->repeated_frames, frames - src_take);
+        } else if (have < low) {
+            uint64_t pad = frames / 32;   // <=3.1% gentle slowdown, zero step discontinuity
+            if (pad < 1) pad = 1;
+            if (pad > low - have) pad = low - have;
+            if (pad >= frames) pad = frames / 2;
+            src_take = frames - pad;
             atomic_fetch_add(&m->repeated_frames, pad);
-        } else if (have > 3 * quarter) {
-            uint64_t drop = have - 3 * quarter / 2;
-            if (drop > frames) drop = frames;
-            rd += drop;   // past the stalest audio: the ring returns to its target band
-            have -= drop;
-            atomic_fetch_add(&m->dropped_frames, drop);
+        } else if (have > high) {
+            uint64_t drop = frames / 32;
+            if (drop < 1) drop = 1;
+            if (drop > have - keep) drop = have - keep;
+            if (frames + drop + 1 <= have) {
+                src_take = frames + drop;
+                atomic_fetch_add(&m->dropped_frames, drop);
+            }
         }
     }
-    uint32_t n = frames < have ? frames : (uint32_t)have;
     uint64_t nonzero = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        uint64_t k = (rd + i) % RING_FRAMES;
-        out[2 * i] = m->ring[2 * k];
-        out[2 * i + 1] = m->ring[2 * k + 1];
-        if (out[2 * i] != 0 || out[2 * i + 1] != 0) nonzero++;
+    uint32_t n = 0;
+    if (src_take == frames) {
+        n = frames < have ? frames : (uint32_t)have;
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t k = (rd + i) % RING_FRAMES;
+            out[2 * i] = m->ring[2 * k];
+            out[2 * i + 1] = m->ring[2 * k + 1];
+            if (out[2 * i] != 0 || out[2 * i + 1] != 0) nonzero++;
+        }
+    } else if (have > src_take && src_take >= 1) {
+        // Linearly resample src_take frames across `frames` output frames so callback boundaries stay C0 continuous.
+        double step = (double)src_take / (double)frames;
+        for (uint32_t i = 0; i < frames; i++) {
+            double pos = (double)i * step;
+            uint32_t idx = (uint32_t)pos;
+            float frac = (float)(pos - (double)idx);
+            uint64_t k0 = (rd + idx) % RING_FRAMES;
+            uint64_t k1 = (rd + idx + 1) % RING_FRAMES;
+            out[2 * i] = m->ring[2 * k0] + (m->ring[2 * k1] - m->ring[2 * k0]) * frac;
+            out[2 * i + 1] = m->ring[2 * k0 + 1] + (m->ring[2 * k1 + 1] - m->ring[2 * k0 + 1]) * frac;
+            if (out[2 * i] != 0 || out[2 * i + 1] != 0) nonzero++;
+        }
+        n = (uint32_t)src_take;
+        atomic_fetch_add(&m->callback_nonzero, nonzero);
+        atomic_store_explicit(&m->rd, rd + n, memory_order_release);
+        return;
+    } else {
+        n = (uint32_t)have;
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t k = (rd + i) % RING_FRAMES;
+            out[2 * i] = m->ring[2 * k];
+            out[2 * i + 1] = m->ring[2 * k + 1];
+            if (out[2 * i] != 0 || out[2 * i + 1] != 0) nonzero++;
+        }
     }
     atomic_fetch_add(&m->callback_nonzero, nonzero);
     if (n < frames) {
@@ -226,7 +260,8 @@ static void output_open(Mixer *m, int rate) {
     int period = 0;
     if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(m->stream), &dev, &period) || period <= 0) period = m->frame;
     m->period = period;
-    m->target = m->frame * m->prefill > 2 * period ? m->frame * m->prefill : 2 * period;
+    int period_target = 3 * period + 2 * m->frame;
+    m->target = m->frame * m->prefill > period_target ? m->frame * m->prefill : period_target;
     if (m->target > RING_FRAMES / 2) m->target = RING_FRAMES / 2;
     uint64_t period_ns = (uint64_t)period * 1000000000ull / (uint64_t)rate;
     m->stall_ns = 4 * period_ns > STALL_MS * 1000000ull ? 4 * period_ns : STALL_MS * 1000000ull;

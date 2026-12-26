@@ -302,6 +302,8 @@ static inline void CloseHandle(HANDLE hh) {
     free(h);
 }
 
+#define WT_TIMER 4
+
 static inline DWORD WaitForSingleObject(HANDLE hh, DWORD ms) {
     WinHandle *h = (WinHandle *)hh;
     uint64_t deadline = ms == INFINITE ? 0 : plat_now_ns() + (uint64_t)ms * 1000000ull;
@@ -309,6 +311,20 @@ static inline DWORD WaitForSingleObject(HANDLE hh, DWORD ms) {
     for (;;) {
         if (h->kind == 1) {
             if (h->set) { h->set = 0; plat_mutex_unlock(&h->m); return 0; }   // auto-reset take
+        } else if (h->kind == WT_TIMER) {
+            if (h->done) { h->done = 0; plat_mutex_unlock(&h->m); return 0; }
+            if (h->set) {
+                uint64_t now = plat_now_ns(), fire = (uint64_t)(uintptr_t)h->arg;
+                if (now >= fire) { h->set = 0; plat_mutex_unlock(&h->m); return 0; }
+                uint64_t wait = fire - now;
+                if (ms != INFINITE) {
+                    if (ms == 0 || now >= deadline) { plat_mutex_unlock(&h->m); return 0xFFFFFFFFul; }
+                    uint64_t rem = deadline - now;
+                    if (rem < wait) wait = rem;
+                }
+                plat_cond_wait_ns(&h->c, &h->m, wait);
+                continue;
+            }
         } else if (h->done) {
             plat_mutex_unlock(&h->m);
             return 0;
@@ -317,44 +333,57 @@ static inline DWORD WaitForSingleObject(HANDLE hh, DWORD ms) {
         if (ms == INFINITE) plat_cond_wait(&h->c, &h->m);
         else {
             uint64_t now = plat_now_ns();
-            if (now >= deadline) { got = 0; }
+            if (ms == 0 || now >= deadline) { got = 0; }
             else got = plat_cond_wait_ns(&h->c, &h->m, deadline - now);
         }
         if (!got) { plat_mutex_unlock(&h->m); return 0xFFFFFFFFul; }   // WAIT_TIMEOUT
     }
 }
 static inline DWORD WaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms) {
-    // The runtime waits one event at a time or event+thread with all=TRUE; a poll loop keeps it exact.
-    if (n != 2 || !all) {
-        for (DWORD i = 0; i < n; i++)
-            if (WaitForSingleObject(hs[i], ms) == 0) return i;
-        return 0xFFFFFFFFul;
-    }
-    uint64_t deadline = ms == INFINITE ? 0 : plat_now_ns() + (uint64_t)ms * 1000000ull;
-    for (;;) {
-        DWORD a = WaitForSingleObject(hs[0], 0);
-        if (a == 0xFFFFFFFFul) {
-            uint64_t now = plat_now_ns();
-            if (ms != INFINITE && now >= deadline) return 0xFFFFFFFFul;
+    if (!n) return 0xFFFFFFFFul;
+    if (!all) {
+        if (n == 1) return WaitForSingleObject(hs[0], ms) == 0 ? 0 : 0xFFFFFFFFul;
+        uint64_t deadline = ms == INFINITE ? 0 : plat_now_ns() + (uint64_t)ms * 1000000ull;
+        for (;;) {
+            for (DWORD i = 0; i < n; i++)
+                if (WaitForSingleObject(hs[i], 0) == 0) return i;
+            if (ms != INFINITE && plat_now_ns() >= deadline) return 0xFFFFFFFFul;
             plat_sleep_ns(100000);
-            continue;
         }
-        // hs[0] is an auto-reset event just taken; hs[1] must be signalled too for all=TRUE.
-        if (WaitForSingleObject(hs[1], ms == INFINITE ? INFINITE : (DWORD)0) == 0) return 0;
-        SetEvent(hs[0]);   // not all ready: give the taken event back and retry
-        uint64_t now = plat_now_ns();
-        if (ms != INFINITE && now >= deadline) return 0xFFFFFFFFul;
-        plat_sleep_ns(100000);
     }
+    // Wait for all n handles (threads, events, timers). When n == 2 and the first handle is an auto-reset
+    // event (WAIT_ALL semantics), avoid consuming it if the second is not ready yet.
+    uint64_t deadline = ms == INFINITE ? 0 : plat_now_ns() + (uint64_t)ms * 1000000ull;
+    if (n == 2 && ((WinHandle *)hs[0])->kind == 1) {
+        for (;;) {
+            DWORD a = WaitForSingleObject(hs[0], 0);
+            if (a == 0xFFFFFFFFul) {
+                if (ms != INFINITE && plat_now_ns() >= deadline) return 0xFFFFFFFFul;
+                plat_sleep_ns(100000);
+                continue;
+            }
+            if (WaitForSingleObject(hs[1], ms == INFINITE ? INFINITE : (DWORD)0) == 0) return 0;
+            SetEvent(hs[0]);
+            if (ms != INFINITE && plat_now_ns() >= deadline) return 0xFFFFFFFFul;
+            plat_sleep_ns(100000);
+        }
+    }
+    for (DWORD i = 0; i < n; i++) {
+        DWORD rem = INFINITE;
+        if (ms != INFINITE) {
+            uint64_t now = plat_now_ns();
+            if (now >= deadline) return 0xFFFFFFFFul;
+            uint64_t left = (deadline - now + 999999ull) / 1000000ull;
+            rem = left > 0xFFFFFFFFull ? 0xFFFFFFFFul : (DWORD)left;
+        }
+        if (WaitForSingleObject(hs[i], rem) != 0) return 0xFFFFFFFFul;
+    }
+    return 0;
 }
 
-// ---- waitable timers: audren.c's render thread arms an absolute deadline (FILETIME due time) and
-// waits on the handle; the period stays 0 there. Model exactly that: an auto-reset handle whose Set
-// happens on a plat thread that sleeps until the deadline. (CreateWaitableTimer handles are freed by
-// CloseHandle: mark them kind 3 and free the sleep thread's reference by detaching it.)
-#define WT_TIMER 3
-
-static inline void win_timer_fire(void *p);
+// ---- waitable timers: store the deadline in the handle and sleep inside WaitForSingleObject on h->c
+// rather than spawning a detached thread on every SetWaitableTimer tick. Distinct kind (4) so CloseHandle
+// does not confuse timers with WinFile (kind 3).
 
 static inline HANDLE CreateWaitableTimerW(void *attr, int manual, const void *name) {
     (void)attr; (void)name; (void)manual;
@@ -371,42 +400,27 @@ static inline HANDLE CreateWaitableTimerExW(void *attr, const void *name, DWORD 
     return CreateWaitableTimerW(attr, 0, name);
 }
 
-static inline void win_timer_fire(void *p) {
-    WinHandle *h = (WinHandle *)p;
-    plat_mutex_lock(&h->m);
-    while (!h->done) {   // done doubles as "cancelled" here; set by a re-arm or close is not waited for
-        uint64_t now = plat_now_ns();
-        if (h->set && now >= (uint64_t)(uintptr_t)h->arg) break;   // arg: the deadline ns while pending
-        if (!h->set) break;                              // cancelled before firing
-        plat_cond_wait_ns(&h->c, &h->m, (uint64_t)(uintptr_t)h->arg - now);
-    }
-    if (h->set) { h->set = 0; h->done = 1; }
-    plat_cond_broadcast(&h->c);
-    plat_mutex_unlock(&h->m);
-}
-
 // due: Win32 FILETIME as LONGLONG (100 ns units since 1601-01-01), NEGATIVE = relative.
-// The runtime only passes a relative due time built from -GetTickCount64()*10000 - period.
 static inline BOOL SetWaitableTimer(HANDLE hh, const LARGE_INTEGER *due, DWORD period, void *a, void *b, BOOL resume) {
-    (void)a; (void)b; (void)resume; (void)period;   // period 0 in the runtime; periodic timers unsupported
+    (void)a; (void)b; (void)resume; (void)period;
     WinHandle *h = (WinHandle *)hh;
     int64_t d = due->QuadPart;
     uint64_t ns = d < 0
         ? plat_now_ns() + (uint64_t)(-d) * 100u
-        : (uint64_t)((d - 116444736000000000ll) * 100);   // absolute FILETIME -> ns since epoch (unused here)
+        : (uint64_t)((d - 116444736000000000ll) * 100);
     plat_mutex_lock(&h->m);
     h->arg = (void *)(uintptr_t)ns;
-    h->set = 1;       // pending: the timer thread clears it when it fires
+    h->set = 1;
     h->done = 0;
     plat_cond_broadcast(&h->c);
     plat_mutex_unlock(&h->m);
-    plat_thread_detach(plat_thread_new_ex(win_timer_fire, h, "fe3h-timer", PLAT_STACK_DEFAULT));
     return 1;
 }
 static inline BOOL CancelWaitableTimer(HANDLE hh) {
     WinHandle *h = (WinHandle *)hh;
     plat_mutex_lock(&h->m);
     h->set = 0;
+    h->done = 0;
     plat_cond_broadcast(&h->c);
     plat_mutex_unlock(&h->m);
     return 1;
@@ -484,13 +498,28 @@ typedef struct { EXCEPTION_RECORD *ExceptionRecord; void *ContextRecord; } EXCEP
 #define MEM_DECOMMIT 4
 #define FILE_MAP_READ 4
 static inline HANDLE CreateFileMappingW(HANDLE h, void *sec, DWORD prot, DWORD hi, DWORD lo, const void *name) {
-    (void)sec; (void)prot; (void)name;
-    return h;   // the fd carries it; MapViewOfFile mmaps
+    (void)sec; (void)prot; (void)hi; (void)lo; (void)name;
+    WinFile *src = (WinFile *)h;
+    if (!src || h == INVALID_HANDLE_VALUE) return NULL;
+    int fd = dup(src->fd);
+    if (fd < 0) return NULL;
+    WinFile *m = (WinFile *)calloc(1, sizeof *m);
+    if (!m) { close(fd); return NULL; }
+    m->kind = 3;
+    m->fd = fd;   // CloseHandle(map) closes only the duplicate fd, keeping the caller's handle open
+    return (HANDLE)m;
 }
 static inline void *MapViewOfFile(HANDLE h, DWORD access, DWORD offhi, DWORD offlo, size_t n) {
     (void)access;
     WinFile *f = (WinFile *)h;
-    void *p = mmap(NULL, n, PROT_READ, MAP_PRIVATE, f->fd, ((uint64_t)offhi << 32) | offlo);
+    if (!f || h == INVALID_HANDLE_VALUE) return NULL;
+    uint64_t off = ((uint64_t)offhi << 32) | offlo;
+    if (!n) {
+        struct stat st;
+        if (fstat(f->fd, &st) || (uint64_t)st.st_size <= off) return NULL;
+        n = (size_t)((uint64_t)st.st_size - off);
+    }
+    void *p = mmap(NULL, n, PROT_READ, MAP_PRIVATE, f->fd, (off_t)off);
     return p == MAP_FAILED ? NULL : p;
 }
 static inline BOOL UnmapViewOfFile(const void *p) { return munmap((void *)p, 0) == 0; }   // n tracked by callers that pass it; see below

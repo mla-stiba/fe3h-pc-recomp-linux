@@ -1213,8 +1213,8 @@ static void ov_set_priority(Cpu *c) { (void)c; }
 #define S_CREATE_CACHE "_ZN2nn2fs18CreateCacheStorageEill"
 #define S_DELETE_CACHE "_ZN2nn2fs18DeleteCacheStorageEi"
 #define S_MOUNT_CACHE "_ZN2nn2fs17MountCacheStorageEPKci"
-// Add-on content (SDK 6.5.0): Result MountAddOnContent(const char *name, FileSystem *, AddOnContentIndex)
-#define S_MOUNT_ADDON "_ZN2nn2fs16MountAddOnContentEPKcPNS0_10FileSystemEi"
+// Add-on content (SDK 6.5.0): Result MountAddOnContent(const char *name, AddOnContentIndex index, void *cache, size_t size)
+#define S_MOUNT_ADDON "_ZN2nn2fs17MountAddOnContentEPKciPvm"
 #define S_QUERY_ADDON "_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi"
 #define S_OPEN_CACHE_LIST "_ZN2nn2fs20OpenCacheStorageListEPNS0_22CacheStorageListHandleE"
 #define S_READ_CACHE_LIST "_ZN2nn2fs20ReadCacheStorageListEPiPNS0_16CacheStorageInfoENS0_22CacheStorageListHandleEi"
@@ -1244,9 +1244,9 @@ HOST_OVERRIDE(S_OPEN_DIRECTORY, ov_open_directory);
 HOST_OVERRIDE(S_READ_DIRECTORY, ov_read_directory);
 HOST_OVERRIDE(S_CLOSE_DIRECTORY, ov_close_directory);
 HOST_OVERRIDE(S_MOUNT_SAVE, ov_mount_save);
-// Add-on content: the game names the mount (arg0) and the wave's index (arg2); fe3h_dlc.c maps it to a folder.
+// Add-on content: the game names the mount (arg0) and the wave's index (arg1); fe3h_dlc.c maps it to a folder.
 static void ov_mount_addon(Cpu *c) {
-    ret_x(c, fe3h_aoc_mount((const char *)arg_p(c, 0), (int)arg_x(c, 2)));
+    ret_x(c, fe3h_aoc_mount((const char *)arg_p(c, 0), (int)arg_x(c, 1)));
 }
 static void ov_query_addon(Cpu *c) {
     if (arg_p(c, 0)) *(uint64_t *)arg_p(c, 0) = 0;   // nothing to stage: the folder is the content

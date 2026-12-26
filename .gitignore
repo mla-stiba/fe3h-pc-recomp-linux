@@ -1,55 +1,22 @@
-# Reference checkouts of upstream projects (tools/fetch_refs.sh), never committed
-/refs/
+# Build outputs, game dumps, saves, caches, logs
+build/
+generated/
+runtime/generated_inc/
 
-# Python environments
-/.venv/
-/.venv-py314/
-/.venv-win/
+# Python cache
 __pycache__/
+*.pyc
+*.pyo
 
-# Personal paths to game files and keys
-/config.local.toml
+# .NET artifacts (jaga-jaga)
+**/bin/
+**/obj/
 
-# Game inputs and everything derived from them. Never commit these.
-# tools/check_content.py enforces the same rule in CI and the pre-commit hook.
-/game/
-/build/
-/generated/
-*.xci
-*.xcz
-*.nsp
-*.nsz
-*.nca
-*.ncz
-*.tik
-*.keys
-*.nso
-*.npdm
+# File sementara & catatan lokal
+list_file_lengkap.txt
+AGENTS.md
+CLAUDE.md
 
-# Build outputs
-*.exe
-*.dll
-*.pdb
-*.obj
-*.o
-*.lib
-*.a
-
-# Coding-agent local setup and notes
-/.claude/
-/CLAUDE.local.md
-/notes/
-
-# Editors, logs and OS files
-.vs/
-.vscode/
-.idea/
-*.log
-Thumbs.db
-desktop.ini
-.DS_Store
-
-/files/
-
-# Toolchain built from source (tools/build_hactool.py)
-/toolchain/
+# Opsional: uncomment jika deps diambil dari sistem Linux
+# runtime/deps/lib/
+# runtime/deps/include/

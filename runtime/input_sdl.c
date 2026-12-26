@@ -15,6 +15,7 @@
 #include "input.h"
 #include "input_map.h"
 #include "input_sdl.h"
+#include "vk.h"
 void gfx_window_apply_settings(void);   // gfx_window_sdl.c
 void gfx_window_focus_changed(int on);   // gfx_window_sdl.c (oe messages)
 
@@ -128,6 +129,81 @@ static uint64_t pad_buttons(void) {
     return bits;
 }
 
+// Ported from runtime/input_win.c script_load/script_apply: FE3H_INPUT_SCRIPT=<file> ("<tick> <button> [hold]"
+// or "<tick> LSTICK|RSTICK <x> <y> [hold]") merged into the controller state for scripted testing.
+typedef struct { uint64_t at, hold; int bit, stick, timed; int32_t x, y; int logged; char text[48]; } ScriptEv;
+static const struct { const char *name; int bit; } script_buttons[] = {
+    {"A", B_A}, {"B", B_B}, {"X", B_X}, {"Y", B_Y}, {"LCLICK", B_STICK_L}, {"RCLICK", B_STICK_R}, {"L", B_L}, {"R", B_R},
+    {"ZL", B_ZL}, {"ZR", B_ZR}, {"PLUS", B_PLUS}, {"MINUS", B_MINUS}, {"LEFT", B_LEFT}, {"UP", B_UP}, {"RIGHT", B_RIGHT}, {"DOWN", B_DOWN},
+};
+static ScriptEv *script_ev;
+static int script_n, script_state;
+
+static void script_load(void) {
+    script_state = 1;
+    const char *path = cfg_get("FE3H_INPUT_SCRIPT");
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "r");
+    if (!f) { rt_log("input: cannot open FE3H_INPUT_SCRIPT %s", path); return; }
+    char line[256];
+    int cap = 0, ln = 0;
+    while (fgets(line, sizeof line, f)) {
+        ln++;
+        char *h = strchr(line, '#');
+        if (h) *h = 0;
+        char name[32];
+        double at;
+        int off = 0, timed = line[0] == '@';
+        if (sscanf(line + timed, "%lf %31s%n", &at, name, &off) < 2 || at < 0) continue;
+        off += timed;
+        double unit = timed ? 1000.0 : 1.0;
+        ScriptEv e = {.at = (uint64_t)(at * unit + 0.5), .hold = timed ? 66667 : 4, .bit = -1, .timed = timed};
+        long a, b;
+        double c;
+        if (!strcmp(name, "LSTICK") || !strcmp(name, "RSTICK")) {
+            int n = sscanf(line + off, "%ld %ld %lf", &a, &b, &c);
+            if (n < 2) { rt_log("input: script line %d: %s needs x y [hold]", ln, name); continue; }
+            e.stick = name[0] == 'L' ? 1 : 2; e.x = (int32_t)a; e.y = (int32_t)b;
+            if (n >= 3 && c > 0) e.hold = (uint64_t)(c * unit + 0.5);
+            snprintf(e.text, sizeof e.text, "%s %d %d", name, e.x, e.y);
+        } else {
+            for (size_t i = 0; i < sizeof script_buttons / sizeof *script_buttons; i++)
+                if (!strcmp(name, script_buttons[i].name)) e.bit = script_buttons[i].bit;
+            if (e.bit < 0) { rt_log("input: script line %d: unknown button %s", ln, name); continue; }
+            if (sscanf(line + off, "%lf", &c) == 1 && c > 0) e.hold = (uint64_t)(c * unit + 0.5);
+            snprintf(e.text, sizeof e.text, "%s", name);
+        }
+        if (script_n == cap) {
+            cap = cap ? cap * 2 : 32;
+            script_ev = realloc(script_ev, (size_t)cap * sizeof *script_ev);
+            if (!script_ev) { script_n = 0; fclose(f); return; }
+        }
+        script_ev[script_n++] = e;
+    }
+    fclose(f);
+    rt_log("input: script %s, %d events", path, script_n);
+}
+
+static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
+    if (!script_state) script_load();
+    if (!script_n) return;
+    uint64_t tick = frame_step_ticks();
+    int64_t w = frame_step_world_us();
+    for (int i = 0; i < script_n; i++) {
+        ScriptEv *e = &script_ev[i];
+        if (e->timed && w < 0) continue;
+        uint64_t now = e->timed ? (uint64_t)w : tick;
+        if (now < e->at || (now >= e->at + e->hold && (e->logged || !e->timed))) continue;
+        if (!e->logged) {
+            e->logged = 1;
+            if (e->timed) rt_log("input: script at %.1f ms: %s", w / 1000.0, e->text);
+            else rt_log("input: script tick %llu: %s", (unsigned long long)tick, e->text);
+        }
+        if (e->stick) { int32_t *s = e->stick == 1 ? sl : sr; s[0] = e->x; s[1] = e->y; }
+        else *b |= 1ull << e->bit;
+    }
+}
+
 void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     *buttons = 0;
     *lx = *ly = *rx = *ry = 0;
@@ -170,6 +246,9 @@ void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_
         mouse_dx = mouse_dy = 0;
         if (held[0] || held[1]) { *rx = held[0]; *ry = held[1]; }
     }
+    int32_t sl[2] = {*lx, *ly}, sr[2] = {*rx, *ry};
+    script_apply(buttons, sl, sr);
+    *lx = sl[0]; *ly = sl[1]; *rx = sr[0]; *ry = sr[1];
 }
 
 void input_block(int on) { g_block = on; cursor_update(); }
@@ -191,7 +270,7 @@ int input_rumble(uint16_t low, uint16_t high, uint32_t ms) {
 
 int input_rumble_triggers_enabled(void) { return 0; }
 int input_motion_enabled(void) { return 0; }
-void input_motion_axes(const float sdl_acc[3], const float sdl_gyro[3], double acc_g[3], double gyro[4]) {
+void input_motion_axes(const float sdl_acc[3], const float sdl_gyro[3], double acc_g[3], double gyro[3]) {
     // no motion sensors on this first pass (input_win.c's sensor thread ports next)
     (void)sdl_acc; (void)sdl_gyro;
     memset(acc_g, 0, 3 * sizeof(double));

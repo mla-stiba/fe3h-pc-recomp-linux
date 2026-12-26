@@ -21,6 +21,9 @@
 #include "cfg.h"
 #include "host.h"
 #include "layout.h"
+#ifndef _WIN32
+#include "platform/platform.h"
+#endif
 
 #define PAGE 0x1000ull
 #define GiB (1ull << 30)
@@ -225,7 +228,12 @@ static int thaw_handler_linux(uint64_t addr) {
 static void commit(uint64_t a, uint64_t n, const char *what) {
     AcquireSRWLockExclusive(&frz_lock);
     thaw_range_locked(a, n, 3);
+#ifdef _WIN32
     int ok = !n || VirtualAlloc((void *)(uintptr_t)a, n, MEM_COMMIT, PAGE_READWRITE);
+#else
+    // Preserve the PROT_NONE mmap reservation and its userfaultfd write-watch registration via mprotect.
+    int ok = !n || plat_mem_commit(a, n);
+#endif
     ReleaseSRWLockExclusive(&frz_lock);
     if (!ok)
         rt_fatal("memory: commit %s %#llx+%#llx failed (error %lu)", what, (unsigned long long)a,
@@ -235,7 +243,12 @@ static void commit(uint64_t a, uint64_t n, const char *what) {
 static void decommit(uint64_t a, uint64_t n, const char *what) {
     AcquireSRWLockExclusive(&frz_lock);
     thaw_range_locked(a, n, 3);
+#ifdef _WIN32
     int ok = !n || VirtualFree((void *)(uintptr_t)a, n, MEM_DECOMMIT);
+#else
+    // MADV_DONTNEED + PROT_NONE zeroes physical pages while keeping the address reservation and write-watch intact.
+    int ok = !n || plat_mem_decommit(a, n);
+#endif
     ReleaseSRWLockExclusive(&frz_lock);
     if (!ok)
         rt_fatal("memory: decommit %s %#llx+%#llx failed (error %lu)", what, (unsigned long long)a,
@@ -246,7 +259,13 @@ static void protect(uint64_t a, uint64_t n, DWORD prot, const char *what) {
     DWORD old;
     AcquireSRWLockExclusive(&frz_lock);
     thaw_range_locked(a, n, 3);
+#ifdef _WIN32
     int ok = !n || VirtualProtect((void *)(uintptr_t)a, n, prot, &old);
+#else
+    (void)old;
+    int p = prot == PAGE_READWRITE ? PLAT_PROT_RW : prot == PAGE_READONLY ? PLAT_PROT_READ : PLAT_PROT_NONE;
+    int ok = !n || plat_mem_protect(a, n, p);
+#endif
     ReleaseSRWLockExclusive(&frz_lock);
     if (!ok)
         rt_fatal("memory: protect %s %#llx+%#llx failed (error %lu)", what, (unsigned long long)a,

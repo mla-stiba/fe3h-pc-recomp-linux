@@ -617,7 +617,13 @@ int main(int argc, char **argv) {
     prof_start();
     // Timed guest waits (kernel.c block_inner) sleep in whole milliseconds; at the default 15.6 ms tick a 1 ms wait
     // costs a full tick. FE3H_TIMER_1MS=0 keeps the default for comparison.
-    if (cfg_bool("FE3H_TIMER_1MS")) timeBeginPeriod(1);
+    if (cfg_bool("FE3H_TIMER_1MS")) {
+#ifdef _WIN32
+        timeBeginPeriod(1);
+#else
+        plat_timer_1ms();   // 1 us Linux timer slack for timed guest waits, audio render, and present pacing
+#endif
+    }
     cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs, .profile = rt_default_profile,
                      .gpu = cfg_get("FE3H_GPU")};
     portable_paths(&cfg);   // command-line paths below still win

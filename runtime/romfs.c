@@ -548,14 +548,18 @@ static void index_path(char *out, size_t cap) {
     strcat(out, "romfs-index.bin");
 }
 
+static void resolve_dir(const char *path, char *out, size_t cap) {
+    snprintf(out, cap, "%s", path);
+    char *sep = strrchr(out, '\\'), *slash = strrchr(out, '/');
+    if (slash > sep) sep = slash;
+    if (sep) *sep = 0;
+    else snprintf(out, cap, ".");
+}
+
 static void load_index(void) {
     char path[2100];
     index_path(path, sizeof path);
-    snprintf(index_dir, sizeof index_dir, "%s", path);
-    char *sep = strrchr(index_dir, '\\'), *slash = strrchr(index_dir, '/');
-    if (slash > sep) sep = slash;
-    if (sep) *sep = 0;
-    else strcpy(index_dir, ".");
+    resolve_dir(path, index_dir, sizeof index_dir);
     HANDLE f = open_read(path, 0);
     if (f == INVALID_HANDLE_VALUE)
         rt_fatal("RomFS index %s missing (tools/build_game.py writes it next to fe3h.exe)", path);
@@ -616,7 +620,13 @@ static BOOL CALLBACK init_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     rt_log("RomFS image %s: size ok (%llu bytes)", image_file, (unsigned long long)ROMFS_IMAGE_SIZE);
     verify_image(index_dir);
     const char *mm = cfg_get("FE3H_ROMFS_MMAP");
-    if (mm && strcmp(mm, "0")) {
+#ifdef _WIN32
+    int use_mmap = mm && strcmp(mm, "0");
+#else
+    // On Linux, map romfs.bin by default so small RomFS reads hit the kernel page cache via memcpy without syscalls.
+    int use_mmap = !(mm && !strcmp(mm, "0"));
+#endif
+    if (use_mmap) {
         HANDLE map = CreateFileMappingW(image, NULL, PAGE_READONLY, 0, 0, NULL);
         const void *v = map ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
         if (map) CloseHandle(map);   // the view keeps the mapping alive
@@ -660,10 +670,17 @@ const char *romfs_entry(uint64_t i, uint64_t *offset, uint64_t *size) {
 const char *romfs_image_path(void) { return image_file; }
 
 // The directory of romfs-index.bin (fs_host.c's add-on-content root defaults to its romfs-dlc/).
+// nn::aoc::CountAddOnContent runs at startup before MountRom calls load_index, so resolve index_path on demand.
 int romfs_index_dir(char *out, int n) {
-    if (!index_dir[0]) return 0;
-    snprintf(out, n, "%s", index_dir);
-    return 1;
+    if (n <= 0) return 0;
+    if (index_dir[0]) {
+        snprintf(out, n, "%s", index_dir);
+        return 1;
+    }
+    char path[2100];
+    index_path(path, sizeof path);
+    resolve_dir(path, out, (size_t)n);
+    return out[0] != 0;
 }
 
 size_t romfs_overlay_count(void) { return noverlay; }

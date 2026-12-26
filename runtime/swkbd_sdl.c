@@ -1,15 +1,144 @@
-// SDL3 software keyboard for the Linux port: the twin of runtime/swkbd_win.c. FE3H's runtime asks for
-// a text through ov_show_keyboard (host.h); the SDL edition shows it through SDL_ShowMessageBox with a
-// text entry where the platform offers one, else a terminal prompt on stdin.
-#include <SDL3/SDL.h>
+// SDL3 / Linux software keyboard override for nn::swkbd::ShowKeyboard (mirrors runtime/swkbd_win.c).
+// By default on Linux, ShowKeyboard automatically fills the game's initial name (or "Byleth" from UI_SWKBD_DEFAULT_NAME)
+// so name prompts complete without stalling or crashing into the unimplemented library applet.
+// Environment:
+//   FE3H_SWKBD_ANSWER=<text>|<cancel>|<initial>   override result (probes, scripts)
+//   FE3H_SWKBD_TEST=ok|cancel                     probe test path: confirm initial or cancel
+//   FE3H_SWKBD_PROMPT=1                           prompt on stdin instead of auto-filling
+#include <windows.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "host.h"
+#include "input.h"
+#include "ui_text.h"
+
+#define ARG_WORK (RT_V143 ? 0x518 : 0x4d0)
+#define ARG_WORK_SIZE (ARG_WORK + 8)
+enum {
+    KB_TYPE = 0x00, KB_DISABLED = 0x1c, KB_HEADER = 0x24, KB_SUB = 0xa6, KB_GUIDE = 0x1a8,
+    KB_MAX_LEN = 0x3ac, KB_MIN_LEN = 0x3b0, KB_PASSWORD = 0x3b4, KB_UTF8 = 0x3bd, KB_INIT_OFF = 0x3c0, KB_INIT_LEN = 0x3c4,
+    KB_TYPE_NUMPAD = 1, KB_LIMIT = 500, SWKBD_CANCELED = 0x29f,
+};
+
+static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static size_t u16_len(const uint16_t *s, size_t max) { size_t n = 0; while (n < max && s[n]) n++; return n; }
+
+static size_t utf16_to_utf8(const uint16_t *s, size_t n, char *out, size_t cap) {
+    size_t o = 0;
+    if (!cap) return 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t c = s[i];
+        if (c >= 0xd800 && c < 0xdc00 && i + 1 < n && s[i + 1] >= 0xdc00 && s[i + 1] < 0xe000)
+            c = 0x10000 + ((c - 0xd800) << 10) + (s[++i] - 0xdc00);
+        else if (c >= 0xd800 && c < 0xe000) c = 0xfffd;
+        char b[4];
+        size_t k;
+        if (c < 0x80) { b[0] = (char)c; k = 1; }
+        else if (c < 0x800) { b[0] = (char)(0xc0 | c >> 6); b[1] = (char)(0x80 | (c & 0x3f)); k = 2; }
+        else if (c < 0x10000) { b[0] = (char)(0xe0 | c >> 12); b[1] = (char)(0x80 | ((c >> 6) & 0x3f)); b[2] = (char)(0x80 | (c & 0x3f)); k = 3; }
+        else { b[0] = (char)(0xf0 | c >> 18); b[1] = (char)(0x80 | ((c >> 12) & 0x3f)); b[2] = (char)(0x80 | ((c >> 6) & 0x3f)); b[3] = (char)(0x80 | (c & 0x3f)); k = 4; }
+        if (o + k + 1 > cap) break;
+        memcpy(out + o, b, k);
+        o += k;
+    }
+    out[o] = 0;
+    return o;
+}
+
+static size_t utf8_to_utf16(const char *s, uint16_t *out, size_t cap) {
+    const unsigned char *p = (const unsigned char *)s;
+    size_t n = 0;
+    while (*p) {
+        uint32_t c;
+        int k;
+        if (*p < 0x80) { c = *p; k = 0; }
+        else if ((*p & 0xe0) == 0xc0) { c = *p & 0x1f; k = 1; }
+        else if ((*p & 0xf0) == 0xe0) { c = *p & 0x0f; k = 2; }
+        else if ((*p & 0xf8) == 0xf0) { c = *p & 0x07; k = 3; }
+        else { c = 0xfffd; k = 0; }
+        p++;
+        for (int i = 0; i < k; i++, p++) {
+            if ((*p & 0xc0) != 0x80) { c = 0xfffd; break; }
+            c = c << 6 | (*p & 0x3f);
+        }
+        if (c > 0x10ffff || (c >= 0xd800 && c < 0xe000)) c = 0xfffd;
+        if (c >= 0x10000) {
+            if (n + 2 > cap) break;
+            out[n++] = (uint16_t)(0xd800 + ((c - 0x10000) >> 10));
+            out[n++] = (uint16_t)(0xdc00 + ((c - 0x10000) & 0x3ff));
+        } else {
+            if (n + 1 > cap) break;
+            out[n++] = (uint16_t)c;
+        }
+    }
+    return n;
+}
+
+static int allowed(uint16_t c, uint32_t disabled, int digits_only) {
+    int digit = c >= '0' && c <= '9';
+    if (digits_only && !digit) return 0;
+    if (c < 0x20 || c == 0x7f) return 0;
+    if ((disabled & 1u << 1 && c == ' ') || (disabled & 1u << 2 && c == '@') || (disabled & 1u << 3 && c == '%')) return 0;
+    if ((disabled & 1u << 4 && c == '/') || (disabled & 1u << 5 && c == '\\') || (disabled & 1u << 6 && digit)) return 0;
+    return 1;
+}
+
+static size_t clean(uint16_t *t, size_t n, size_t max, uint32_t disabled, int digits_only) {
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        int pair = t[i] >= 0xd800 && t[i] < 0xdc00 && i + 1 < n;
+        size_t k = pair ? 2 : 1;
+        if (!pair && !allowed(t[i], disabled, digits_only)) continue;
+        if (o + k > max) break;
+        t[o++] = t[i];
+        if (pair) t[o++] = t[++i];
+    }
+    return o;
+}
+
+typedef struct {
+    uint16_t prompt[0x101];
+    uint16_t initial[KB_LIMIT + 1];
+    int game_initial;
+    int max_len, min_len, password, numeric;
+    uint32_t disabled;
+} SwkbdRequest;
+
+static void request_from(const uint8_t *arg, SwkbdRequest *r) {
+    memset(r, 0, sizeof *r);
+    int32_t max_len = (int32_t)rd32(arg + KB_MAX_LEN), min_len = (int32_t)rd32(arg + KB_MIN_LEN);
+    r->max_len = max_len <= 0 || max_len > KB_LIMIT ? KB_LIMIT : max_len;
+    r->min_len = min_len < 0 ? 0 : min_len > r->max_len ? r->max_len : min_len;
+    r->password = rd32(arg + KB_PASSWORD) != 0;
+    r->numeric = rd32(arg + KB_TYPE) == KB_TYPE_NUMPAD;
+    r->disabled = rd32(arg + KB_DISABLED);
+    static const struct { int off; size_t max; } texts[] = {{KB_HEADER, 0x40}, {KB_GUIDE, 0x100}, {KB_SUB, 0x80}};
+    for (size_t i = 0; i < 3 && !r->prompt[0]; i++) {
+        const uint16_t *t = (const uint16_t *)(arg + texts[i].off);
+        size_t n = u16_len(t, texts[i].max);
+        memcpy(r->prompt, t, n * 2);
+        r->prompt[n] = 0;
+    }
+    uint64_t work = rd64(arg + ARG_WORK), work_size = rd64(arg + ARG_WORK_SIZE);
+    int32_t init_off = (int32_t)rd32(arg + KB_INIT_OFF), init_len = (int32_t)rd32(arg + KB_INIT_LEN);
+    size_t n = 0;
+    if (init_len > 0 && work && init_off >= 0 && (uint64_t)init_off + (uint64_t)init_len * 2 <= work_size) {
+        const uint16_t *t = (const uint16_t *)(uintptr_t)(work + (uint64_t)init_off);
+        n = u16_len(t, (size_t)(init_len > KB_LIMIT ? KB_LIMIT : init_len));
+        memcpy(r->initial, t, n * 2);
+        r->game_initial = n > 0;
+    }
+    if (!n) n = utf8_to_utf16(ui_text(UI_SWKBD_DEFAULT_NAME), r->initial, KB_LIMIT);
+    n = clean(r->initial, n, (size_t)r->max_len, r->disabled, r->numeric);
+    r->initial[n] = 0;
+}
 
 int ov_show_keyboard(const char *title, const char *prompt, char *out, int n) {
-    // SDL3's message box has no text entry on all platforms; the reliable cross-desktop path is the
-    // terminal the game was started from, which the player has while setting up.
     if (!out || n <= 0) return 0;
     out[0] = 0;
     printf("%s\n%s: ", title ? title : "Text", prompt ? prompt : "input");
@@ -18,3 +147,69 @@ int ov_show_keyboard(const char *title, const char *prompt, char *out, int n) {
     out[strcspn(out, "\r\n")] = 0;
     return out[0] != 0;
 }
+
+// Result nn::swkbd::ShowKeyboard(String *out, const ShowKeyboardArg &arg)
+static void ov_swkbd_show_keyboard(Cpu *c) {
+    uint64_t *str = arg_p(c, 0);
+    const uint8_t *arg = arg_p(c, 1);
+    char lr[96];
+    if (!str || !arg) rt_fatal("nn::swkbd::ShowKeyboard from %s: null argument", ldr_describe(c->x[30] - 4, lr, sizeof lr));
+    static SwkbdRequest req;
+    static SRWLOCK one = SRWLOCK_INIT;
+    int utf8 = arg[KB_UTF8] != 0;
+    uint16_t u[KB_LIMIT * 2 + 1];
+    size_t n = 0;
+    int confirmed = 1;
+    const char *forced = cfg_get("FE3H_SWKBD_ANSWER");
+    const char *test = cfg_get("FE3H_SWKBD_TEST");
+    const char *prompt_mode = cfg_get("FE3H_SWKBD_PROMPT");
+    int away = kern_core_away();
+    AcquireSRWLockExclusive(&one);
+    request_from(arg, &req);
+    if (forced && *forced) {
+        confirmed = strcmp(forced, "<cancel>") != 0;
+        if (!strcmp(forced, "<initial>")) n = u16_len(req.initial, KB_LIMIT), memcpy(u, req.initial, n * 2);
+        else if (confirmed) n = utf8_to_utf16(forced, u, KB_LIMIT * 2);
+    } else if (test && *test) {
+        confirmed = strcmp(test, "cancel") != 0;
+        if (confirmed) n = u16_len(req.initial, KB_LIMIT), memcpy(u, req.initial, n * 2);
+    } else if (prompt_mode && !strcmp(prompt_mode, "1")) {
+        char pbuf[0x101 * 3 + 1], ans[KB_LIMIT * 3 + 1];
+        utf16_to_utf8(req.prompt, u16_len(req.prompt, 0x100), pbuf, sizeof pbuf);
+        input_block(1);
+        confirmed = ov_show_keyboard(ui_text(UI_SWKBD_TITLE), pbuf[0] ? pbuf : ui_text(UI_SWKBD_PROMPT), ans, sizeof ans);
+        input_block(0);
+        if (confirmed) n = utf8_to_utf16(ans, u, KB_LIMIT * 2);
+    } else {
+        // Default on Linux: automatically fill the game's initial name, or UI_SWKBD_DEFAULT_NAME ("Byleth").
+        n = u16_len(req.initial, KB_LIMIT);
+        memcpy(u, req.initial, n * 2);
+    }
+    n = confirmed ? clean(u, n, (size_t)req.max_len, req.disabled, req.numeric) : 0;
+    if (confirmed && (int)n < req.min_len) confirmed = 0, n = 0;
+    uint64_t buf = str[0], size = str[1];
+    if (buf && size) {
+        if (utf8) utf16_to_utf8(u, n, (char *)(uintptr_t)buf, size);
+        else {
+            size_t units = size / 2;
+            if (units) {
+                if (n > units - 1) { n = units - 1; if (n && u[n - 1] >= 0xd800 && u[n - 1] < 0xdc00) n--; }
+                memcpy((void *)(uintptr_t)buf, u, n * 2);
+                ((uint16_t *)(uintptr_t)buf)[n] = 0;
+            }
+        }
+    }
+    char prompt[0x101 * 3 + 1], shown[KB_LIMIT * 3 + 1];
+    utf16_to_utf8(req.prompt, u16_len(req.prompt, 0x100), prompt, sizeof prompt);
+    utf16_to_utf8(u, n, shown, sizeof shown);
+    if (req.password) snprintf(shown, sizeof shown, "(password, %zu units, not logged)", n);
+    rt_log("swkbd: from %s: \"%s\" (%d-%d units, disabled keys %#x, %s out, %s start) -> %s%s%s",
+           ldr_describe(c->x[30] - 4, lr, sizeof lr), prompt, req.min_len, req.max_len, req.disabled,
+           utf8 ? "UTF-8" : "UTF-16", req.game_initial ? "game" : "default",
+           confirmed ? "\"" : "cancelled", confirmed ? shown : "", confirmed ? "\"" : "");
+    ReleaseSRWLockExclusive(&one);
+    kern_core_back(&away);
+    ret_x(c, confirmed ? 0 : SWKBD_CANCELED);
+}
+
+HOST_OVERRIDE("_ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE", ov_swkbd_show_keyboard);

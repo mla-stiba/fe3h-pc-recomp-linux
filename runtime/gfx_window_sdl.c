@@ -51,6 +51,7 @@ static int g_applied_fs = -1;
 static VkSwapchainKHR g_sc;
 static VkFormat g_sc_fmt;
 static VkFormat g_sc_view_fmt;      // FE3H_COLOR: the UNORM twin when the swapchain is sRGB (patch 0001)
+static int g_sc_want_srgb = -1;     // matches source VkFormat sRGB-ness unless FE3H_COLOR=unorm forces UNORM
 static VkExtent2D g_sc_ext;
 static int g_scaler;
 static uint32_t g_sc_n;
@@ -277,7 +278,7 @@ static int window_main(void *arg) {
             exit(0);
         }
         input_sdl_event(&e);          // input_sdl.c: keyboard, mouse, gamepad, focus, cursor
-        if (menu_is_open()) menu_sdl_event(&e);
+        menu_sdl_event(&e);           // menu_sdl.cpp handles F1/ESC to open and guards other events when closed
         if (e.type == SDL_EVENT_WINDOW_RESIZED || e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
             __atomic_store_n(&g_dirty, 1, __ATOMIC_RELAXED);
         if (e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED)
@@ -382,11 +383,10 @@ static int create_swapchain(void) {
     if (nf > 64) nf = 64;
     vkGetPhysicalDeviceSurfaceFormatsKHR(c->phys, g_surface, &nf, fmts);
     if (!nf) return 0;
-    // FE3H_COLOR (patch 0001): an sRGB swapchain, so a blit from the game's sRGB texture re-encodes
-    // on write; UNORM was the washed-out bug. Everything drawn OVER the image (the menu overlay, the
-    // thumbnails, the PNG capture) keeps a UNORM view of the same bytes. color = unorm restores the
-    // old behaviour for comparing.
-    int want_srgb = strcmp(cfg_value("FE3H_COLOR"), "unorm") != 0;
+    // Match the swapchain format's transfer function to the presented source texture unless FE3H_COLOR=unorm.
+    // Presenting R8G8B8A8_UNORM (0x25) into a *_SRGB swapchain applies double linear->sRGB gamma encoding
+    // and washes out colors; matching UNORM->UNORM and SRGB->SRGB preserves exact output colors.
+    int want_srgb = g_sc_want_srgb > 0 && strcmp(cfg_value("FE3H_COLOR"), "unorm") != 0;
     VkSurfaceFormatKHR sf = fmts[0];
     int found = 0;
     if (want_srgb) {
@@ -436,6 +436,7 @@ static int create_swapchain(void) {
     destroy_swapchain_locked(c);
     g_sc = new_sc;
     g_sc_fmt = sf.format;
+    g_sc_want_srgb = want_srgb;
     g_sc_ext = ext;
     uint32_t img_n = 0;
     vkGetSwapchainImagesKHR(c->device, g_sc, &img_n, NULL);
@@ -517,12 +518,23 @@ static void flip_locked(void) {
     g_flip_on = 0;
 }
 
+static int fmt_is_srgb(VkFormat f) {
+    return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+
 static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer) {
     int general = layout == VK_IMAGE_LAYOUT_GENERAL;
     gfx_window_start();
     VkCtx *c = vk_ctx();
     SDL_LockMutex(g_pl);
     flip_locked();
+    int want_srgb = strcmp(cfg_value("FE3H_COLOR"), "unorm") != 0 && fmt && fmt_is_srgb(fmt);
+    if (g_sc_want_srgb >= 0 && g_sc_want_srgb != want_srgb) {
+        g_sc_want_srgb = want_srgb;
+        __atomic_store_n(&g_dirty, 1, __ATOMIC_RELAXED);
+    } else if (g_sc_want_srgb < 0) {
+        g_sc_want_srgb = want_srgb;
+    }
     if (!g_sc || __atomic_load_n(&g_dirty, __ATOMIC_RELAXED)) {
         if (!create_swapchain() && !g_sc) goto out;
     }
@@ -624,7 +636,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     vkEndCommandBuffer(cb);
 
     VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
-                                  .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT};
+                                  .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_render_done[idx],
                                  .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
